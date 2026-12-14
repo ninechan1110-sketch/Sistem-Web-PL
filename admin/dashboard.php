@@ -1,0 +1,1787 @@
+<?php
+session_start();
+include "../config/koneksi.php";
+
+// Cek sesi login admin
+if (!isset($_SESSION['username'])) {
+    header("Location: ../login.php");
+    exit;
+}
+
+$admin_username = $_SESSION['username'];
+
+// Ambil data detail admin yang sedang login
+$q_admin_info = mysqli_query($conn, "SELECT * FROM admin WHERE username='$admin_username' LIMIT 1");
+$admin_data   = mysqli_fetch_assoc($q_admin_info);
+
+// Nama Tampilan Admin
+$nama_admin_tampil = !empty($admin_data['nama_lengkap']) ? $admin_data['nama_lengkap'] : ($admin_data['username'] ?? 'Admin');
+
+// 1. Hitung Total Permohonan Pengajuan
+$q_total = mysqli_query($conn, "SELECT COUNT(*) as total FROM pengajuan");
+$total_permohonan = mysqli_fetch_assoc($q_total)['total'];
+
+// 2. Hitung Pengajuan Ditinjau
+$q_ditinjau = mysqli_query($conn, "SELECT COUNT(*) as total FROM pengajuan WHERE status = 'Pengajuan Ditinjau' OR status = 'Pending' OR status IS NULL OR status = ''");
+$total_ditinjau = mysqli_fetch_assoc($q_ditinjau)['total'];
+
+// 3. Hitung Diterima & Ber-LP
+$q_diterima = mysqli_query($conn, "SELECT COUNT(*) as total FROM pengajuan WHERE status IN ('Sampel Diterima', 'Contoh Diterima', 'Preparasi', 'Analisis', 'Validasi', 'Selesai')");
+$total_diterima = mysqli_fetch_assoc($q_diterima)['total'];
+
+// 4. Hitung Ditolak / Batal
+$q_ditolak = mysqli_query($conn, "SELECT COUNT(*) as total FROM pengajuan WHERE status LIKE '%Ditolak%'");
+$total_ditolak = mysqli_fetch_assoc($q_ditolak)['total'];
+
+// --- LOGIKA PAGINATION DASHBOARD ---
+$limit = 10;
+$page  = isset($_GET['page']) ? (int)$_GET['page'] : 1;
+if ($page < 1) { $page = 1; }
+$offset = ($page - 1) * $limit;
+
+$total_pages = ceil($total_permohonan / $limit);
+
+// Query Ambil Data Pengajuan & Relasi Pelanggan
+$q_pengajuan = mysqli_query($conn, "SELECT pengajuan.*, 
+                                    pelanggan.nama_lengkap AS akun_nama, 
+                                    pelanggan.username AS akun_username, 
+                                    pelanggan.instansi AS akun_instansi,
+                                    pelanggan.alamat AS akun_alamat,
+                                    pelanggan.email AS akun_email,
+                                    pelanggan.pekerjaan AS akun_pekerjaan,
+                                    pelanggan.no_hp AS akun_no_hp,
+                                    pelanggan.foto_ktp AS akun_foto_ktp
+                                    FROM pengajuan 
+                                    JOIN pelanggan ON pengajuan.id_pelanggan = pelanggan.id 
+                                    ORDER BY pengajuan.id DESC 
+                                    LIMIT $limit OFFSET $offset");
+
+$data_modals_admin = [];
+
+// ============================================================
+// HELPER: GRID CHECKLIST PARAMETER TENDER / KONTRAK F 7.1
+// DISAMAKAN PERSIS DENGAN pengajuan(1).php
+// ============================================================
+function kontrak_param_checked($jenisStr, $keywords) {
+    if (empty($jenisStr)) return false;
+    foreach ($keywords as $k) {
+        if (stripos($jenisStr, $k) !== false) return true;
+    }
+    return false;
+}
+
+$KONTRAK_PARAM_GRID = [
+    [
+        ['label' => 'Air', 'match' => ['Air (Terakreditasi)']],
+        ['label' => 'Protein Kasar', 'match' => ['Protein Kasar (Terakreditasi)']],
+        ['label' => 'Lemak Kasar', 'match' => ['Lemak Kasar (Terakreditasi)']]
+    ],
+    [
+        ['label' => 'Energi Kasar', 'match' => ['Energi Kasar (Terakreditasi)']],
+        ['label' => 'Serat Kasar', 'match' => ['Serat Kasar (Terakreditasi)']],
+        ['label' => 'Abu', 'match' => ['Abu (Terakreditasi)']]
+    ],
+    [
+        ['label' => 'Ca', 'match' => ['Kalsium (Ca) (Terakreditasi)']],
+        ['label' => 'P', 'match' => ['Fosfor (P) (Terakreditasi)']],
+        ['label' => 'Serat Deterjen Netral (SDN)', 'match' => ['Serat Deterjen Netral (SDN) (Terakreditasi)']]
+    ],
+    [
+        ['label' => 'Serat Deterjen Asam (SDA)', 'match' => ['Serat Deterjen Asam (SDA) (Terakreditasi)']],
+        ['label' => 'Selulosa', 'match' => ['Selulosa (Terakreditasi)']],
+        ['label' => 'Lignin', 'match' => ['Lignin (Terakreditasi)']]
+    ],
+    [
+        ['label' => 'KCBK & KCBO', 'match' => ['Kecernaan Bahan Kering (KCBK) & Kecernaan Bahan Organik (KCBO) (Terakreditasi)']],
+        ['label' => 'VFA', 'match' => ['Volatil Fatty Acid (VFA) (Terakreditasi)']],
+        ['label' => 'Lainnya', 'match' => [], 'isOther' => true]
+    ]
+];
+
+// Ambil parameter non-akreditasi dari data tersimpan.
+// Semua parameter yang tidak termasuk grid resmi di atas dianggap "Lainnya".
+function kontrak_param_lainnya($jenisStr, $grid) {
+    if (empty($jenisStr)) return [];
+
+    $selected = array_filter(array_map('trim', explode(',', $jenisStr)));
+    $known = [];
+
+    foreach ($grid as $row) {
+        foreach ($row as $item) {
+            if (!empty($item['isOther'])) continue;
+            foreach ($item['match'] as $keyword) {
+                $known[] = $keyword;
+            }
+        }
+    }
+
+    $lainnya = [];
+    foreach ($selected as $param) {
+        $isKnown = false;
+        foreach ($known as $keyword) {
+            if (stripos($param, $keyword) !== false) {
+                $isKnown = true;
+                break;
+            }
+        }
+        if (!$isKnown) {
+            $lainnya[] = $param;
+        }
+    }
+
+    return array_values(array_unique($lainnya));
+}
+
+// ============================================================
+// HELPER: format tanggal ke Bahasa Indonesia (sama seperti pengajuan.php)
+// supaya tampilan dokumen Tender Kontrak (F 7.1) di dashboard admin
+// bentuknya identik dengan yang ada di pengajuan.php.
+// ============================================================
+function format_tanggal_indo($timestamp) {
+    $hari_arr = ['Minggu','Senin','Selasa','Rabu','Kamis',"Jumat",'Sabtu'];
+    $bulan_arr = ['','Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
+    $hari  = $hari_arr[(int) date('w', $timestamp)];
+    $tgl   = date('d', $timestamp);
+    $bulan = $bulan_arr[(int) date('n', $timestamp)];
+    $tahun = date('Y', $timestamp);
+    return "$hari, $tgl $bulan $tahun";
+}
+
+// Logo resmi BRMP (base64) untuk header dokumen Tender & Kontrak (F 7.1) - sama seperti pengajuan.php
+$LOGO_BRMP_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAIkAAACKCAIAAAAR0v4wAAAACXBIWXMAAAsSAAALEgHS3X78AAAgAElEQVR42tS8Z7Bd13Um+K219z7hppeREwESgWAAwQTmIIqkKFHZlmiNbAXLM7Zb7Z6edk+Vy61iz5Sn3O2ZdrfbrrY9bUt2O0myqECJQWICcwZFAiRBEiByePmmk3ZY8+O+B4K01DZn5Cnr1C3gvXffO3fv/e0V9vq+dUhE8I93CeABGXx16goAQAAADiAAEggAKqCC5KggkpCJwCRBB9JKh7JirUEaACRICEKKmREEIcBZT6A4FmYPVN4ZpRGAACXQYfFjGRWjoiAiIkIsSilDRCCGJwEhQIAACCCCwTtg0MKAhSD01kw4LE5z8CJAEegns3ga/9jX4qwW0BG8NfTF2QIESAARhMEGWhPF0AoQImYA4CgBEKx1Elgp0gyQE9fPOlEUJbVUAAcIggd5tbByJCQAMzEBCiAoQar59M3jnA0hJNFgKRgIIAaFt0BY/P8UMAHgxZ+QvH2CP8GV+8e1G+DU/emdnxNAEMAPEEIIYAAEIoEmHsw3OC8iSpN3AhZSHEADUwwLSHiPEEB95P0iA5AmjTpqFjaCimA0oMEGgA8IwXpPREQKCCJCREopUnzaOgQhBsJgwCR8OjDh72wwBkhAp+yGfmJ284+LjQAecmom/HaQhEIAn0JFAAUyYcHngQCPID4QSCGrSp0agfIIfZQVvEEEqBzFofLoyy+//Orrr/V6vSUTS88755wzz9jQRIMhCqRFYuiYVIrIgDV4sMHFOQBEanGN+dTqCxBAAihAi5C8Exi8zfJPgwcA00+H3QhQwYdFx8YLlrEAUlhAShZiDqABXZz2xzxYHlSAAzrSz2ENJQI6gZkXXnrxxX17Htz1qDNgZoTgnAtOGKRBE62xjWvPuOjc7Recfc5yjGtAQTyKlkuVFSKKlCatMTAL56ANgEDkCX4xSiogFrDIO7AJpxvNadsOC6HppxObU8AMPHegt83WCDhfdA4MRBBGCZTw8+grpCXCq703Hnv+yedeeuHk7HTOVde4gkpvXQhBkzZKR6wMOJvvJaybcbpsaHT9yrVbN206Z9PZZ5nVdXAMJT6wsCHWrJkYwoPxyCI2YTGonI4NFrOEd9gNToPnpwkbDy8IBD7N9vnUvOQUNgQAKoCqhRl7Ba9RInSQT7tupGuPvfn0vY/ev+fAa30pQ6QzW8zlnWhJw7If+BMWsICCcJCJ1pjNi6LTq/p5TGZsZHjtijVrhpZ84ZZPLdFDTTQVIPCwPiad6oSESRY87oJnI5BALyaZclpG8GOWEgCI6KclFwgiAgoLeAwC5lsOgAb/CC3AwwImCFAilHAVJEN1LMwe7Ux+6Xd+y0aoTMjZ5bBeC0eGI+4WPSgCDW4hINKsNKui009MlESxIgqVE+cB1J0aL2uXnX3R9Vdcs3XV5iZqjJBgEIpIgTnQW3ZxKk7Su1mif4Lx5kfehxDgBSQLa4fF44gEGIMAkIAZTAJUPpSh8iZksAISqCnMP/nqrrsfuf/pV3fxUFoZ7yJYLY7FDhJmESgDIiJaWECREAIFYWZvLUSglFJqMLw0qCUyXE11W3Hj8gsuuuHya7aOn9lCaiAxVBQ48hzDLGb3AEGCJ8MggizYBUJw1irit0xk8MUgQ2P+J5enveM+C+MWwLnF9F9QOYggiqDgqkJHEZR2wffLwkOSNHVAH1UfflImn3px131P7Hxx3ys24frSocnOjDMIhix5gUAJtI6UlkLIifc+hMBESimtNTGXtnISWCsdRWCqqgJVCSspGqoISngoSlc0xjav3nDt9st3rL0ghapDpzCxQDkFLwgMFkQUEKy14kMSx2CGACEsmNc7PBgB/FOSQ0OAPEcQsMCYhT0VfGHLOE0tgl14Dxa+J/mc783q/MHnHtv5+KNHJo8hjSRRc0Vnvt8ZXbXMszjvc5uHsoR4RFFdp+iEGEZrrZSCiLW2cqV1bnTpRL8scld4gigKTGx0rI0OTJXAipQWuR0yyVnL129etf5Tt3y0iWgY9RbiFCYCEBjBz+X9qJ7GbADx1pIXRYQgKopP35g/ndgMqiB0qk4jDlKgIpgCZQ4bAAead51Dx44emD32p9/7yzxyQqqE7duyCl7XkrRVO3H0CLTWSmtWhlgLacWJmJpLuRLnXPCeiLRmYwwZPTk34ylwZFQ9Cppzb0tbOXGslHeOiBpxPSIlpUfmlcVE0rr2wh3vv/KGjcNrGc73yqGo1ojqObxCrBaCZFAgDaIgC15O3g7PP02f9iNdnBA8PIEdQl5leVkEhbRWE6gOegJlgUnM7H1z33O7X9iz95VDU0ezxOdcgbWpJToyzvvSWe9luNliC7JeB8RBGSEVYByuvvCqpWNLzlizdsWy5ZHS7c78iRMnZubnTs5Mn5w5efDEsZPzU72qCJqTRj1uJXP5fAUXIF4ohCBChk2q4950Ow60vDFx4ZZzrt2+49z1m8cwBEiKOkCF73vn6lHSoEQBDGEQvz2HHkz5n3SetoCKiIh4guWQ+8oGr41WiDx8gWoePQvZO7X/qRefe2b3roPHj/ZdoZOYG9obOBWIKIBLW5WFZahExQkbypwq3VjS2rz6jEvPu/DS8y5YF6/OkWsoDWWg1EI0GBxEQoayY7uT87N7D+/f9dKLe/a+cmjmaLq0XmgbWHlFFbMoCqyEVKw0VQH5wkdsXX/WZRdccs76LcOqOaHHEsQKABzgI7ABDxz0O+A5/TT6Tw4bOe0CYEmsMn3YQnIhBNCcnd9/7ODByaPffeieuarXdpkzpOqRRFy4KrM5My8Gds2sSTjVcVOn80enLth4zs2XXXPlpouXYzQGPCqb58PpKIEBYXhIgAsCLyLWVlCsE8OIKvi2dOd6nbbr/s5XfnfWteeLPOfg07iMdM+WtixRryEQW09VMBUSUg0dD1PtQzvet2nFhjPXbxiNhjSgISlMDO1hFaBADKK3XqeSvP//sZGFUsvg8CxYKO8qAB4AAgUHsewdRIASMiU9R9wpOnve2PPMrmdffXPvXNmWWM2XPaoZSqOCQuaqSjwZbYyB81qIiaQKktmUo9Wjy9aMrfyFj9+2xIwtwUgM8ihR+nqU1CkJCIAoEANq0dUMRunhrHgQCWDFi4hn6SB7pb3/yZd2Pbn7hdemjrZhfSNGEvWrPrRSxBqibFAuwIXU6loR1yQeHRretGHTjgsu3Lp+YwuJq4p6lCgQQylwBBWBIyEtZFgtnqT/7uLxOwsK8t9D8t1iEwY5caFRgCqwgqoDScCg0CERpm23iOg//7c/nul12i47OHs8R2V9VaFwVAYjiCERKpK8qkofyCQmSsGRdeKtE1c2TJIK68yfMbz8A1e859ptO8a41UKqoBQUwAE8yC4IALLB/iVAgQUyqJwqaIDfgs0LOXgOlcFcyHIKltRD+56648G7988fn/e9tu9HjYgjuLL0NjdMESsEgktCYGI2pDi3uggraqOrxpaND40aE8/NdiOoSzedf8uOa89IRsjDswsUlJxW/RzUsJn8IjYEZmDhnPvjnaB+13mXABQEbBdMZfHnfSuaqogoSva3D9z3/OPxUK1js0KcaKGIlYmCgkNRhNKWTgisTMOkEpTrWWetEpWSWTG8rD81u2nVmo9+9P2XnnH+CGp1cAJtQIMDugc7oAIKiEdZh3IoHZwNVgIxs+KIoR2cBitoA50ARlGkoKEC0KSmVFkrrt264bodGy58aerVHzz50NO7n223uyVsFIF1Yr2V4FkZiVEUuQe3knocp9ItT7Yn52ambCX1emPtho2TB4+nOvnEtR8pSxsDFDOBiEAQCAECooWT92LFnfEP4nveJTa0WE8HRWAG68EtBGgYYkz2p6nReOal53Wib3zfjdu2X/B7//E/l7bqFf1ev+9gOeJ6XFOR9hJgRXKE0iun6lF9qD4yFtU+fOl156xef8bydYRgq2IoijS4nc8PpaMVbA5XibckFlJKqMS+1p+pXOkLV1UVAkgx64i1Wrpk5YAoIyfKS6riuk5qiBUkItOIkwK9otser8Xvnzj/qls3+Ft/8d7nHrjn8QcPTh/LOGRiLQlHnOqoFpQDcU+oyE3lx6PW6MiwtX7tujPe8/5bv/Jfv7xv3+s5MtgyaQwJZKHOIQHCQIDwAnFKP6oA9+Od2rvnPYlAOIWKguhAADrz89Fobdb1GfyDxx/q+WJ2bmaFWfJbv377zOTU3oP7Xtm39+CxA9PdmbwspQq2LLXSTZMumxjfuGbD2es3rV6xeknUXG2GRpMmQB5oMwKQA50Yc5idnJ85cPTwwSMHj508MTk70263u1VekvN0iuBmAIFYCFlRGmOSJKnXmxPDoyuXLV+9YuXS4dHzztgYBcSkJmh4ojlUFf2WQgM1C/+R8699z7mXnyy6Lx7c/+TuF149uL+fd2JIEKoQvJPI67F0+Kxla9etWHXjTTdboihquqqsp/FUPnNWY9l0d3a4OaoG+ZrQosMaMHXEFH4EGvQT46R5gLYCRwABOgBeADRHGxljdHjFs52XJ/M2YnX02LECvQ1Yu37Jsm1LtmYXVzmKDEUZrBfnqjLRJmFOhJs6aqEWQxFCirh0tuvyjHyhMe97z7+2e+ezTxyfn+pXWS/r5lUBPwi2IUBgIk80qG6xeAAi5CHxeFJI6PvseLf7WvsIjuxOkqSh9RDMWJyeu37zrdfesL62UshaWOO5qdKaro2BV0S8/tyzrj/3+q4v8qqfzZ0sil4hLqk1xoaGx2utEaQRDMAl8MzUnskTx5aMjn/z+9/5tQ99rjTwgFqg7/itwm5gEEj4lHM7Vc8mqJ+g3aiBOWoIDVgOCWB4xokwN8PyX7/+F1NZW7x1vhpBo3Idg1pDRw0kDokDcrYWFVJpItaAQwHJeYHjV290TzaaY32tHnzh6Tvuv+uNqWOhrqoIfZcHFhOzSo0O0CIchAjgCGGhnkYAESnNTNyvMmECk6QUSHmSLPTnC38iL5scvXJ03/ce/n6c4+zVZ/7CR267dMP2o+3JxNS0TgTciOImtFdpljTUkpaDrUiEKSYdQyVgQpjuzdQbY1U/T5KoXXTvfODuW2684ax0jYUwoGmRpT6VjCmcrisIg+KO/GTjzeL9SQhBIAESwFJCSpZnj+9+bfpQOt7yRd7pzHuUE3qsBl7M4+CAGoyHkQXZhPUQkPbADLon8s7JSP7wz/7woaceTUda9SWj3QmTiSNDRe5YccyivFeV104MsWGFYHmhTqIGMZcdEVGiUhd8VVVekY60Y4Iiz0QxI0ldkBx6br5/cu6Nl/7mD1w7++zP/vzWdRvPHd+cQhdVUXaz0UZrRWxIG48wSHyKkGsvdaMZHDeWzqHs93oUaYqI6ub7zz0cX3HTGbRSA0TQg+UKp8kjaODdcLowgX6COht5px4jgETYzaBfQO58+AcnerNKqdVD43k3a6GGUJAzGsYMHC9DCHYh0aoy5AGBwFOYfPyZJx/c9fTjR/a5WtLcvLKsqqPdqSiJtdZ5r1uL4phU7IldiIKvR9Foo9WoNZeNr4iiyCRxlMTMLCKust7bKsvn5udPTk/N9uezylUkTFSJsKZOp1M43xxq+boudWVTZ334d9/80+W1kcs2nv/+y6+/ZOXW8bFhOFvmVWpiBO84QKsW15lhBGWZIdHdvJ2mKTQfnDw2vnzsnmcfufLKa5fBKygBhGHC26mgt04zvAhaOI2j///u0xhVJSIh1kRKIOJ93glVYHXv7vuf3/uSRJqEup3Oueu2ZrYD1qzMYJcMNDUEQKzWplt2VJyUwJ177v7b73/n6MwJtGKMRHnR67fbjbi+NE1DadGz48HUrFk1vnzrhk1nn7lx/Yq1I/WhCEpAMYyFB5QAJSoN1lAF8gZSh8LCO6APe2Ruau/B/QdPHHni2ccdx1WMypMYUpFuw0qLEo4P5d2TP3zgsZcev+aci2+76dYtQ+uKqqNoREh5YgPjARsqDR0nSQUnHsuWL89dVZ8YKiN6c/747/63P/ztT3/Jwo6gLoQsz4YaNWQBigcKLDoNFvx9FYR3jU0I8CJC8IogrnCZaBGOHz/09B333jmbtcdXryhmuhq6P9ueMGMpIlgHb8EMILggRkGpI52j9dbow4ee/i9f/8rBzklbp04drIPyxWgtMUHZTu7a7WXN0R3nXnLh1m3nn7k1oaiuajFFeoF6Fu+tAdd0wyLM2PaYGc2RB7gJjMcgoE4IAqqAdSNLzh5Z1wvZv7z5c6+2X3/s+Wee3P3CG9NHnDjVTE0tqqoqSTSxzny4f89jj+zaed2ll//yhz/XAlehYtUoAYEzTPPz7dHhIYZOo1hL7pzjZpRJ1Q/VofbkVx/+5mevvm0euc2yVa2x+XZ/uFm3mTMD/ZsAtJAe/L2lnXfv0wQm5hKhGwrNkChuo3OsOP6173/7pf1741XjLngClODCcy6wsHnwTZPAsA/eS/AKDiFHXjTDv//ybz2zbw+N1/oxzea9eLQhzulOTlXWSJpnr9189bZLL968bVk6poWGaUgN4pYgiCJmJpCGEq9BFqzMcAHbRMKgBBxcmQgzsYjEjFSZEYx7DvPVzBVDG6++7rzsOvtGeeTxF59/4JlHf/jGy8MjzaAqUpgtOmXWa6TJt1999J7fePRXbvr0jZff2EQSACDYKls9POLFgTiJ4jhEI62haVW6IF7zyc7sHQ/etXXzlvOXbKnVajOuMzbUaneyoUbtHcHgLbL7J1azAaoycMw92HnXrem0gn1l7pU7H/n+955+ZAZVsmyiLKuGNXo6+9q/+8MxF7VEDyV1j1CKJTIV5ED/8FMvv/DV794h9fhoZ3oq6zSWjsdDjen5uXKuc87IivdesOOay65c21qRgmswI6gbaASQcBAlYE8IjEBQQAp0e3NUTwKZv73vu9u2X7BudHWWd8dNLWGNQV0k+EDBaSZmDfHwpdiKJIOdc70T/bnpsvsHX/nDI3MnKxN0MylhOVaiOExn62Xs/DO2fvCTnxiOR0fRbMLEvhxWKSHMoTiJ/D9+60/vfuGxfuxVGtl+3rR6aTr8v/2r31ypxpdhCL5sci0hHqhzhQASEhDcaXnvj4436vbbb39X2Djrg0JB3jLn8Ptw5LuP3fednd+XodRFVHhbM4nK3Kra2M9d8+Ex3Yy0qYLvkyuJewgvFwe+9cR9dzx876H+9KzrqzgenxhHHk7uO3TG0Mpf+vCnfuVjn9lx1rZl8UQC00S9iboPoTPfadaaxJqYZFGxVAE2+OBzx+K1fvTlZ75293cme/OrNq4xUZSoyBAoMAAQk1KKWYHIBSo92RAHbnA0qprLkuFV9fGbrnjP1Tsub0/NHzpwuDU0WlT+xLGTjaERm+Un2tP3P/V4c8XI8tEVFcoRrud5JzVxFayQoZZ54InHnJJGq57lOUdqZn766WeeuunqGwGpbJnoRINxig6lQbZ7itX+sQW1d4mNQCuugrWsCsgbOPK9J+7fueuJE/25kGqKjAvi+1U51fuV2z67pjk+ZoYI5EkDUR/h4aPP/vk937jvxacmpTeyZvlkZ5aEE9FDqH3iug/8s098/rxlZ63VK4bRimGohFRBkaqpWiNtFHnhvYQgAhATAxowxD3XNVEyic5/+vM/PtydeXH/3tHlS89asYkgXnwoC3aeRUAcgBCESRHrgYqNodh7b723rm5q3vvrL7x+89Ytzzz5bJFVGzdunZ+ZGRpuHpk54RLau39fu2ifsWZVQjRuWhrwCIF00mw998aLs502a8qr0pvgyCvi3S//cOvZW5ak4wnivMoiFdECKqeONfITxWbhjzCP6tX80A+ef/jB5x491p40zaRT9ONGDeCynZ2zduMvf/BzQyqKyXghRzzp2o+8/tzXdt7zwO6nZpBFy0aPzU8Pj4y4XrmqufRffOIXP3nRratMa6Ua0U4ZUEqqpuOaSTjo4ISJImO0VlqxJlLilQ86BGLrlMwh+97TD93z1M6qaaaKdi52Yu2SpekyTRwbrYwiw1AUFIJizxCFgfEFQQCTMlGUCHjYDFWw480ln7zmk0ktevqBx9ljrpxfsn5Z11fz3c7xI8c6J6Y3LV09ktaVF61UgSDQrsV7Xn+ln2WiqVBVY6SRxsnh/QeO7z90xaWXOVs2opqG4sXzIZ2mB/vvYvOlLw1OkoNjpEAEQqfqcqcVgAa68k6VOa0OuBN3P/3A3U/dd2DmqDMIRqk4DpZsp1qSjH7+oz+/ZnTJchplKEvqiJ2+++mH/vKubzx/YI8ZayTDQ51uV3ke1Y1PvvfD/8vH/8ftw5sSa4dtHEMlCuLhLZIBH0AIXgAKXjAgsBZG4+G9hc0ZTx176U++/ldlrOds1loyfvjE8cpW2zafHSGk4IiICETKgRzEhYEUHQI4LwHBsFJEDCZQhDhYB3IXr952yfkXHDtyOEd2ZPo46bjVGup1+vte3zc/PbtyxYpGs85seigruNVjax599vH2bDutJ6apZ9tz3lbDrZGDRw/vfvXViy65pMktGqwqndJLySIbp05f4YXuEgSCqNt/898gBJA4ChbBQzxEQEXej4yGkM1zZYwQ+t61UeZGH0Pnjifv+tp9d5zMT8RjcYgIxHBaldr0zcXrt33++k9NYCgr26zNazjxxw/+1bcfvXcu9E0aRTqqi6nlauvout/4zBc/uv69TXBL1AjX2AuIwZ6VREpoUJER0opIgTSVwXsFR8JExHDBOaOmUf7+1/7kzaPHveba8EivLI5PTRqmq3dcvAQ1znupiuBVlRXeGCaK6FSVFlqRVjwQxgwYQgOpK1MnFYlfVh+6fsdVXsn+Q0fKrALYNFKJ1ZHZE4/88JmzLzo3jRsEDggRzNU7rnz+ieckhMz1orrJqtLHKh4b3vXGyy+8+tKmi88eVkOdaq6mIgUqq4p11Ben2LD3EBYJwrAIYUHdHwRB3f6bXwIJmAKJX8i/iQFD7IpSaa0i3en3cnht4or4MNp/ufNbdz/+/R73qaULlKVzoZKWbnFHtq/d+ms//yvsqhFdD9pNof1/3PEHu47uPXjyqNI8OjQydfC47vsPXfXen7/l4xcPb62BQr8/ouoaDB+gAPZCnoHFDhgZaIwDwRGIeKDjHRBpOYV99vjX7vo2K9PtZV/8n/9lFCdTM1Pd2bn+5Mw15144YiJtAxwrUhKpsIgKvc29nJJrQ4GUQAsZoUiImYaWjF1+5eV7XtpTVKX1rm9zTo2uRY899diaTeuSejKM5nQ+PWSa520++9HHHsmQOSWWUIZQKombdUfhpZd+uHTl+PLhJQk0g0jRsanJVmN4rjPXMDUEkBroXsQvlPpl4NNuBwmIARGiAaerQZqpyLIoiUAyW/R1rVaC3siPfuORu7698+43545GY7U+lYX39agWWR2mi7OXnPGvP//FNenSEd3IkVWo/svffvnZw68enZ1KTNKMa75TrB9d9rM33fqx69+3OV2bgiBVApWaGhEKW4KF1CIfBSyI/AfYACAa6IucWCYmoq5kf3bX1187/GaeFZdefOkNF92weu3KnTsfVCEc23/glvdeP8YtDSHRYOXAApi/Tz42+GQiYmYhNHRTyF1z5dWv7N7d6XTSWg3EeV50Ot2XXnzx4ksuMUaPmzEFrGwsTUaT3Qf3zmY9Yh2nqXWBtQqVO7L/zcP737z80ktrKsnyriIea45MzkwtHRk/RYWe6hEbBBIFVrd/6d8O9AgDd6gWdhZBwCTCyMm7WDno/cWxbz18z9cevLOjyng8zchmRT9J6w2uhdlqY2vlL3/icxdMbEmh++hUcF978JvfeOgu1zCVuAjKt/sTUeO2mz/8czs+tISaCEWNlBFOdQ1gB8lCxZGmhZLbYlKzoJWA9V4zD6Jn5UvFBNCBueO//zd/oupxb6bzhV/4fFKP1tKqJ/c8FbwNlZ0YHl6/erUBG5NA2HqJDNOPibynn/No8WKgn7WXxCMMXHHJ5a/vf73Tblvnrbi0XuPI7Hxw5znbzlmRLmE4Qblp+Vm92B2bmpyema03WiaOO71OCH5ifCLvdB5+4MFLLrowTWuJjr13I/UhEllQszGdpoInICgodfvtt4NIBhVcIQWiQTOTs9CUia1YLPQr+f47dt79/ecfPe7naiuHC+17eQ9RbAJHfVplRv7Vp3/lsjXnRUAEnpfOd5+496/v/44fMsfnZ0eGRrgIa0aXfvZDn7zl/KuHwDVI3XJNxTFpV9nCu5I8TELQCkEtRknQouMhBB+U4sGmKn1Fih3C03t/+PDLz2bBrRxa8oHrbzwjWsUI3FDPPvWk0urI4cNX7thhlEkpZVKamAk/Tj72I8/gLNQwSQRJKWHQZdsve/aF56Y783Gznrkyc1Xhqn2vvbH94nOGOIkRCLJp5bll7A8dODzf6URJ7MWXtqjVU6EwOzf9xBNPXH/1tbYoSKhmaq6qjNYLh55BriNEC4kCszDCwIsIc2B4RmAEAUJgiGIHPoAT33n8vruf2XnSz4dhPed7naKr4rhl0jBfrKlNfOaDt121+qJQlXVE7dB+49j+O35w57SdL1RI46SY6Z65YvVnP/Zzt5x97ShS7XwdcYwIjuCIghBRxAmBc1Snq1JOCVNITm32AASwOIR21Xvx1d2WyAZ/4fnbVteWNqEZ5SWbzmlESSAcmZmcD2XFqodCWIgh9h/Ulfk2nDxz5mMbRhHVvPyHX/utized53sls+6WOTWSA7PH//0f/C5Dn5g5ESNKEX3ggps+ft2tK5OxcqYbgePEzGSzHclGNyw/bttf+I1/Piu5SmsZSsRmIdbJQn+JApRAQ7FA/ebtt8uAaJbTzkQk0KggBcIb1dHvPHH/fc8/erSYtQ3VV6VzBcBNSprWbBle87Er3vcz294fUAyroelqZv/Ukd/76/97Rvoz6FfBj+j6snj4A1ffcOPmKw0q38/G4jpXAZVHZUGs40jpaMDSlVVWU5EeyIUWGfZBgAg+KM3OOWK2HKQLq8AAACAASURBVAJosjf31Xu+fSibrdUbP3fTB7cMr6vydt3EgcKbxw4dnZviSI+Nj29cfpYBxzDKMeygKeBHh5nTr1POxc51VK3B1jtrh+ImQ112/hXP7H2+hBejsjIv8qKRpM/tfuqGq66NEPeqbFSNr1mzkhUdPXEsK3tRLbZw0Nx3ZWt4eGZ+7qUfvrTjissjTgbHFVDg05zagtMQ8KAJ6K0u7EUioBTbQzmL7OnXXvjOznvenDsWjTW6rqubKSVJTUWYy8er+GOX3/ixC2+OIHXULMLJov3lO7+698TBI+2TzYnhVr2mOtVnbvnYR7fdWIduIF1SH5dBA2eaIjLQCkQheBFrgKGo/g6G9lTD2MKCBTcgeD1Cr8qOTJ5Im3UAW9ZuVvCjJh1B3ESyYe06771j3HX/D+bQD9AOLnhHsfoHdjMvIERkRobAgIpqppaAa0C7e+L//J/+97rXqgyNWtMrmi47uw68+t1nH5pHPhGNVVl3FSY+csX7dpx5bsub2EODMlv6RM0iN8uHDxWzv/47tz99eI+DzuEtYMkHXvQPi0CwAN2+tRbECJVzWQYtQqFPtgI9uvfpO+6/e7Joo646vq8aqSsKKW3cdeeOrfvcez7y4QuuG0cSQ82Fbgf2y/fe8eLJNzGS1sdHOnPz1LefueXjFyxbP4ZkCDEPknely+DBg2YPBSFDqgYTAwlILTS2cQAPmLuFgjmjzIskigkofMnQL7y829TT3FYbNmwoqyyGUjYYiLjykm0XAcHUopJcO/QCBGDn3LttMxdCReIHJDMzPKVCm5orh6B++9d/c1naQmmVUpJGbRP+euc9e+YO9Vy2stZMgBUY+vyHP3HduZcWJ+ZbOlVK9bvtIua8zv2mmqT8t7/8e6/aQyXQRj7VnwsQ51zRyyDIO8WC0qCWmChCWXhOtG7VszKftv2A+JE3n/vGg3fvPfamT1g3E5VopVkFagY9JrUbz73s5m1XT6ARQ/WKfsTN7+554IVjr89yPtmfZ61cz16//Yobzr9068TaOnQEUn7QZUghUo45qEWbEHCA8dCe3uoZf4cxs4rVQG4lYOqid3jmeKfsaW3GRsbqUUOBEx2zcF2nzXpDs3LO5WXRy7MKXgDWBHp3itgAWEbJ8DzoioLyXAM3QWdi2T//9Bcaolu1+nR7zib6cD73p9/+Ws+VvdxGgEixkkd/8cO3XXrm+dx1Q6aRtIYrhE6oOqiOVrPH3Pwf/e2f7w9Hj/Wm0/rwnO2KkqRRy9v9tJmQgMVj8CiEgAANT6FLNjeyp3fgzkfve+zlXbkOuplUzua9nu30m06ZOXvz9qs+fu0H1kZL6hIRIJF60x/97pMPvDZ72Na1SZOyk1965nmfuO7WLa11w0h08GIrBhM0oIljB7ZgT6d51LD4WuiMpfAOMpwVRDwck+pJcWTyRCneez8xPBpBAQEDjVGQlONanATnsyzrdDqDN1jrdytVFizQ5xVDeIH/jzxSIIG/ZtmFH3/PLQ2JIm2mO/OuHj3zxu77n30spDybzbeoNoJ0Ay//1Z/5zJmtFVFBumIEglZVQl2ueLx27/MP/fW931KNWgYbmVq36IEQxwudPawFg3pAUjOFsx2X67jRg/zNvXc+u+8V34gby8dt8L1eh4IM6cTM2SvP2Pbpm35mGcaC80z6xNy05to37v/uvpnDhXJgGW0NxZY/fcsnzks3xiCflT63Brqm0oEsdvDQAXlH0vT278Pp3eLyViuPiCiYQDTXb5s0CSGMDY8p6LwsBr/tvVfgRr2uQKG0ea8/6JRhrf5fycgDEATBk2ARntizKV0d+MjlN27fsHm8PhypKGilR5p3PHL3rkOvcC0WgOEh5YXDZ3/82luXcrOY6hnPWmsYCtqZ4cTV+K4n7n9p6rVJzGUoKdaVLbimi14hBKYATShLF4DMF31UOWTnK0899uoL074fjTaspn5VKKVH680xXVsfL/nVj3zuDLVyZm5a6VoBnvL5K/n+ux+/L6fKRJS326pX3rz9yqtWbG/ARIiMjpO4FptEgQnw3iMEBqlTB8xTTx3g07U8i+Z0qiUxhNNqsNR3lUqi2EQjrSEDw8wwBoAyWkHVkjQCRwCqiiEBTt7ZgP4PkhUpBIVACIP+aTBAzIKxuBHBNxzddvOHltdGxtNmb2a+FP965/gffe+vHEwfhbO2HowS9+Fz33vDtqtGQ6JzQe7gHcRNdiapwW0qfv8v/riD/Hg1pXUsGiCwJgBMPhBBDboYNUe6Po3uV+/+zqzNykTlHDJX6ShK49T28/aRqdtu+NC2kY0huPHhZb3gM2B4fOV/+MofzdsMOkRMurJL4uYXPvo/NKFROgKJ0kQkIhICWR+Da2yMQAmUnFbPOvWSH0WmE8E6IIQQBAjwVbBevCatoAReaQ1FAYGhZPBEDlBqIiUwUB5+IKZ/V6bDCBGCWRhO8ISwMEIm4SRwC2bb8KbLz91ezHTrHGdlVjTo6SOvPHjwiTnbr5la5JXu+SaiWy+/8aIzzzel2H6eaKNqaa8/LyqgrvYe2/8X3/5qPRp2CIGRZd2oFguBmQGBiXTlikjFOcrvPf79vUfeLCOuNGUheEVRFPmyYhfWL139/kvfI1lhnNKkO+JOInups/+JPS+YVhyCNYIVzZGPXnfTWiypWZ0Gk5e2FO8QSlvZ0mlRhjSF0/IwgQxKmQqBf5zYChB4N+Bxg4clMBsNwFU27/b6tj8otlXWCsjBuaIU6xPWSkhDOe8CEN5lgzkBsUMcxEgYtLE4RiAGIe90yfox3YogN1561YVnbhlLG4mJsiSUw9FffO8bc1VPQCjDaG0YWXlmbfX7rnrPWNzUjjS4HkdpZAI7p0J9fOh7D9x7KD/SRkcQlOHFncFc9TIAZXAV5GB+4p7H7o8nGi6WYAjkxSPk1neqMyfWfeajP19Hva7rjShp99o1FXfR+09/9gcrNq/NIVXldSEra0t/ZvtHet3ZYRNHrBJtjDakNBktsfYRB8AW1enBnwSB4ABLC6yXvI3MWLAnF/yg9OTgDUwtTo0yylOZVaVzgHIIlYKCJlBVWHGiKdakCSqEMCgzvyO6yd9NCE//PjACk1ckg70ED/YECKdxPdJpBPJVsdos++IXftXOFUYUFOar9tHu1NHezLFqXjeb/U5vuNaKEK7dePGq+lgjaMlskVWsk6L0upYca08tP2v1l7/2Fw7wUI4RxBGE4RBFNRCslgLu24/cPce9WelJg102FyWJciRdP8ajK+MV29ZdYKF1FDEw3qhZzBw68epMOX2se7Ii0qbJ/eiLn/pnwZfLG+MkYHIKpCQEwJEqmDtAxgi1yFUVKg8HeMALSfDwFbylUASb+bKUavCMJwdfhRLkxJCQMMUCYphmOlTMZrHXB984aNJaBp8DlUKGAqBOu++qwCpqDI930FfKBFfCVhBYa13wHlIG5wEL5K7yp8nGEAAnsAGVgAxI+6ArL2UQO2DFFYE0cocC49FwgriG2s3v+UB/tsf93nDdtF3ny3f/rY2GTqBySYSAlugx6H/xc5+rlaQqIm+8jyVqzGbdoWVjU3l71xu7DxfT88i8ZmImAQ8erBMEVnwPxf5jb3Z8XipbhBytOpFoLyPpcE2iy869dBxjKRIHBISOnbfIn/nhU5PtyRLOmKjo2puvvHntyKqWqiF3oADv0O8jL+GsD1WJokRRwgcEnUQwBAi8Dd6WrqxgLRwArThSJiI2gEZQElgAgtGagMoVABno9StX15K6iuL5Xr9yVkAz2YyBLuHmyh5F2qQ16zE+OqGgaxxH2hBr+AV3p0CGtRfv4Z2EgY06iB/wiyRQDENVUXkAGkpxwhwzG4bNS4QA1gCsdQq0NJo4a9m6M5esHkqSot+WiPedPPLM3J4egtUEhgmowYzFja3rNirHmiMiLQM/jJCHMpNq/9HDfZSndgnDAAaewMo4+INHDgeIMabMsihJQmmrotRC9Si56Lxtg8xnoEws4E/mc0++8Fzhbaxj5YgKe91lV7aQRFCaB9JzRhoD0EXVCrQE0QSiIahgy8ASdHDGV1HII7GGBaQg/d58lfWoKo13CUISJLKiPeCgYOBJO9QRp4i2nLUliqJOqPafPBxEYnAciIEK/qkXnytYrEIURRO1Ue2CAksYdB5QKmSYKQSFoCQYUGIiQXAIFsEqFBqVRqVCpeCbxunBYkmWZ/1O1xbWpDHIIyZvKA8WoGHUt6/ZdMWWCyLPwQZrbS/PHnjowQCpgh80UBuo4UZrx0UXqwAti88zHOiEnfMS9rzyshNHII+w+NgihoUwTAU/PT8HxUophKCIvXNinc/LjevWr1DjARUvnMiCMfXHX3z+8MxkVEuZORLatmHz5om14istSJJEgKAIwSMynMQgyuba7enJLG8bY9qSzXI5q8s57XuMAqGAL+HTRsvU6joygVBVla8qhAAQBiFKEIFjkAHWTSxXpCoVjnWnT0wf97AjjaZFLsBTP3y+gM9ttemsjXWkkSgN1c8yDI73hl2eF1k3y7LAYhFm8rkebAdlD74L10aYRTWNagp5Dpms5o91JxnSSpORVp3YW1dIzE6hUiRGESQFzmwuuWrLdlVKEqVZljeHWs+88Ox8mA8cKvGDcmCK2vlnn5eaiHwgH7TQ4LltAVBKvbF/30D3aYMXggaj8CFz1urQ8V0XPESsdxzH8CFmnWhKnLrmkisSaI0gIYB5pmpLpO967KEiIlNLev08CfjIR29eiuFIcuUCNApfsVLEnlwlPiil6q16XTVKoID0CV1UPSmtdySkiXSAEkx6SaO4ppOYtY44BEkHYblwYAMRCqJBGnZpbWjN2NIjM/uh5OEnHtl669LY1ANk2s4dnj6eeRspvuKSHRrSNDUGrECUnpk6Pjo8pNOUIF1bDBocipg6oVfBVyFY+MVNy0yoUxxH0oiSAoUBsQuRMSCuIBWcgDUbj2AQRhFvW7Vh5chE1j/pI7bBFkX2xAvPnrH9ZrcoYI9gVqbLlo0s6cwdhoATMHMQ6MhoRNNzs4o0QAFBCBoKIIaiCv7E9FRSSzN4ZmZIWRQ1UQZqOGmet3ELYOtINIGBEu5g99grxw7SWAqtQhWocuevOysFUoqpCjZUVlykdWXY6cCiEo4tQtf39x458MbJw/c+8ehclc33uv0iZ08ROCHFkMrZjRs3XnLRxdvOPm95fSJlbruCCzvSaBhFAJhNQEihl5qhay+8dOc3f6ib6WPPPX7bLe+PTAREjzzz1Gy3XVT5GWvP3LLhLAfLSAI4aF0CtYmJPnyJonCVRahs/vrhA8+9sOvJXc8VwRXels4Ggig2xhhFQya6dsdlV1xw0XjaTEQPpy1P6OZ5Ix0qYDUiBWYRXxU1jidM6/LzL96387tDzdbJE5MrW0t+8NiDH9v+3tqgG0eCIophtmw4682nj1SV1YmpiIIENoYcV9YSlIcwUwC0A0hBISrQOXD0kEkT5zIVK+8q9kReo3JLJ8YaKtGQBGyIK8Bqufv+B7lV66sA5xtJetmm80dVLYEYGxQYzESqAiaRx5R68vtOvvLk0088v+elyflZq0JBKILz3hNRHEUWCM5a70MzevTQy/e/9rwKvGJ8yY7zt7/38mvPG990wM0voWFGiJQGKAIp+KvP2776wdGpsjuVZQ+/uuuqbZfl6Nz96AMBIRW+YttFQ6izIEeVUoJIz6Oa9fOiqAx296t7fvDA/a+8tpe0iuu1drcDrWAUR0oIjkLhMimdM+ab93z7G9/6ejNKt5193g1XXrt545ZaWs/gPYIeFDSCGI4MK0h1+QWX/eX3v22axgYfYj5w4uBrM29sH9sQwZOwIhH47VvOe+i5x/MqV9DMbK0VQmmrQJFHsHAGRgBdOYEhGdAhx4567/s2pySNlFZax5VmbyeGx3xeJumQgvK28oYL2PuffLi2fOTo5KGUzVg0fNsHPz5G9RjM3lEUQZNCmENu0Hh+5uWdjz/6/Eu7TsxOWgnKaIDgJIni4dGR0dbwUL3FwkWW94r81RMHdBonzXqwbjLr3PXEzkdfeH44qX/xc7/UGwsNisbRVLAJdNnpLW+NXrH1/LufeRh189f33bl828aDRw7vPbRv4/oNdj67+vztETihuIRjAMrMuvlSR9948Fs7d+7sdDqaFdfiEEKn1200GrVGfWhkpNFqMnO/yNudTtbvFv35Uqyum1zj/heeuP+Zx7eeuXnH9ktuvf79MRRBAMuekkiToCzL9Y112mubFUMjrW6Vjabxi6/v3jy2KkVKRBqKQtiwel2qjDrFf0jwEgpbEVFAsPCMGIDWhnJ4gIaioZMnT3pIs9ls+9IHH8dx1u+PqnTLmRsbcT1FHJzVShUojs9MOU1zeU+I6mmjmOud1VqTQqtAiGqn2rUNzN/s/ObX7/tuz5UZ2TAU51Vx4bbzrtmx48KV58SQBkwNMYMtvAcIpoTLYfdPH37i6ad27X5xpj3fdXmWV7/6b//Xm6+5/mdv+mDUTJtQDl4pUgifuumDT+56sq3D3u6J/+sbX9n/+hvrzj5z9sDJT9304eW1oRS6h16MRoZwIpva/ebeP/3O35zszZa9TCsVRcnalauu2nH5ZRdeYqAMFIFOqScBONhpP5O5Yteel77+rW9ldWWgD/Rm3rzzmzvve+i3/vW/GRtehSBRFFWVc6AkaTG6v/Spz/7OX/5xMtEqXTnXnt+zf2926bWjlMYUeaDB6ShC1csiRR7ig6MoCkWIoshm1ooNFP4fxt47yK7rOvP91k4n3HND526gkQECDABJgDkLpBgkigq0aEm0bMt5nMae8XjGnufwyvY4lMc1HmfJyiPZskTbkmwxSKSYoxhBEIEgQKQGutHphhN3en+cBsTxq3n1/unqqu66de89tfdee63v+30AWXjBatAJOQcThsp757133oHDOUdEcRC2W62QyVrvrr1xwJHTxzNvKmellNz68zecF4DOIWRXpCOeccK2dZvG2iPH3nzdJjLqdH7rN/7rCJqr0OFIRxE2oRisM4YJRQgBVqEAorWjF135nvMX35Pun3nrgcceefLZZ1ZNr37kmScPHDjwk/fce8WW7ZH1441mgWJ9OHX3e+/67OPfspF76fjBIGRvHNi/Y2T67pvfo0Cz5el2MHoGvdKZB7/zwP2PPFiGzFuzZnr6+iuuuuHKa9aGU4CudDYh2w62lvhY6EpXROSFavLVx/nc5Tuv2rzzkm89/J2nH3vqxOKZ1fHw1q1bAy7JW1tUFCtw5jmzcBGCrWs3N2RQ6NIJ8IgfO3OigDbwEo6DSXAF2VBh7grn/L/hFL0TVSQAcO8sgeDb7TY575wDc0TMWivBQxWMDg0rqBpiYMg6YM/BfYUtraVIKkr11Tt2SnBxtpN8FlJLCnTV+ouPXXHMmGpO97tl+bm//psfuueeNcPRFJI2qAUhoCCYB/V0VVXVdJCAwRE0iUkE61cNb7tnzZ033vyVb9zndXVq/vRv/vHv/cgH77n39rvfLs90gkaG/ObLd39tz9NvnjnK4rDdGspOdX/up36GYJtoq6D5Vnky9/TFL3xp/0uvkodk0btu2P3ed9+2sbHWIjflYCRoNmRDAEVZukonScJIQsYAeihOIxtCZ4DFt94+/NQzT2tvp6em1iSjd7z71qnmqPLcg1vtIMgDBQzBbWhOt6LmwuAUawfE/bHZE3PdpTWdUedADAJcQQ41W0v9nlsxdvv6uTDGaulv3e8WzIETY3AMNDkxAYCTZx5gzBrLHYh4q9VhYB4ejDkiDXPw8KHa1qNICl3u2HKBPCu8AEdNpOBEAUgAH73hrm3btv6XP/6dkXawdHTmk3/8p+zej+++YGfoAs9ieII22rhm1GCNBjINwRmgyrx0ZRDLTXJ0etV45yPxa4cOfOexh7vd7t9/65/2v33wV37mFwNwB9bzvenpta8vnixLc/LI0Y1JK46CEnoZg1N+cHKw+Md/+mf95e5oI9m6ZtOP/siPtOOkHSQSVQdREETwtugtt6IkkRFkDHidFQ5OqEAIpdHto/r7f/j7Bx//LlPB5Oj4+eu3/IeP/swatAQIHiRDco6olqI6yVgDasPqNYf2HyemCq8NE8dPnbi0s9k5xxhj4BKy0xpi6QnnHDlCrX46+2zOkmaJMe8CYhxgoNWTU4xW/omo1r/6sqqEUg7eORCxmmA+t3RGSCbBuHYNrlZ3xkSt1WEEgmPwBOagHAntY/ANrbHP/OH/XCVabClbNzT+pU9/4a8+9bcnl+crEsuumhn0WKNhmDh1Zh5qxRxKMmzF7WEexaZy5fKlnfNuueyaj3/0o0Mj7RTlC4de/7U//903MTOH4s8+88kXnnteFKalWccH0uL3fv+/vfzWGzPoH1o+9Uef+jMbkUrCm9+9+9/95E9sGJraEEyMoRmDbJ57o5XjzbDhHABoa7t5WoXKx42ewIHFk3veevN3/+i/7X9l75rW+Prm6J1X3PQbH/3lYYQcNhv0XVUB3jknAQk0WdBG6KEvuWh7EjdUyA1VzbHOwSNvWjjviHkIcIJvNptE5L19hzmDBJ1bN54AAbdC8OFwE+OjrIbkMLLOcSE4R1mWBNKw9fXVgc7ky9oaIqYYR16tGppqIOTgBNK1fLQ+bODhGbc+r9LJxkgO+59/+ue//u1vffOhbw2NDr14YO+h//nfr9t55Xvffcf0yPQZVFaXrbHxPgBveWkUmCAJ7xIRK6HmUYwiOX/Vpp//hZ/9u3++77Fnnuhy/V//7PdZyY+dOI5GcMGmjcOtZrawfGL/wSCI/uwLnx6dnporsj5VC7PzP/2RH3n3ZddN8FEFgtPWOa9tKGQoAgJKZz0jw1jFUMm4glhG9sLel59+8dmHn/wOV7ydNCfGJj9x78c3T66P4W1VcBkbCxYHAOBZXUlHjAjgld+yfmMYqZ6vSqtJ0N4D+80dNWIf5MmRi8PoHGiOPOB8vSTq8WNdjAhYB8FAjuCHgo73tqafaWuCMJSSV6Wp6edn5+dmdmEOHN46Cakrs3HVdF0m+HfEWrCzExjnfdxoLKf9nk3P62z44Q9/9LY77/jzz39y/9HDPZd+9on7v/Ls4zfsuub9t753XWvdKdt1XDZIDYVRAoRe+6Jg8F76pgiX7ZmER+Ns7Lqbrn976dQL33v+/B0Xp1kWTY62ZHD5lgs+cP1tBPP5//XZvYcOns6Wz8zb5arI8/JH7/3IrksuHeFDDL6BOGCCGCC8syZzljPhZNg1qQfL4d4enH5x3+vP73310PGjg3S5Mzk+GjV2brvwjhtuOX9ko4DXeToetRlgGxyM6isaPHxaqCiyHomKOtSUjJe6JMG7g65czt3ZWQcAAyOldM7UeF7na35HnUtS2xo8AwTcuVAKHiOBY3AAGVjDIyYlkS/PzVMsyMAtDZa95JUvJSQzbnJoVKK2336fOcVrQSKcCIQxVRIGDR4emT3anhjuRGt/+cd/9nv7X3/wiUf3vXWYQvns3pe//dh3V41NXbJr5w3vuVWS6EIOIWgSidAw78B81w7Ag8P9Y4+//OxjLz17enlh7br1s7NnSMVDKvn1X/wPF8v1Fn2N8sd+6Efve/SB+x7/Nm8kLRU0uH74mw/O7zt83aWXX33+rpJrZsFAggviZGALY7R3TKrvPv/I4y88e2p5oYDtFVlpXazUldt33X7NdbtW74hAiwun141MiWhI5wXJwFuAI0+zQAScKzIOgC2qSEYhyQCSO2rGjcFS3mZKk7NiJX3CwhCR9+QIDpY8MQ/yjIME+DltY22nYnlZBUEsYNrBsEGeO4AzbkzRT4eClkfF4Ii8gTEwe9/cF7RjX1Rpmk42k/HOaISgpmetuFhqoD85kPYExl2tKt0yvrr+yw45fcH26evWb3/ypRee3fPy4RPHiFcz3ZOzT5y6/7FvcKpp9JyfFZpaeO2dDANDPi1y50xTKZeiKmEJZZmOGhHJQQvySG9+rLXGhYHjYXe+P8LiNjWrtPf6i6+9fvCNz4Vf8YNKEmMkPCPvvXFWG2e8i4PIGCNFwDnv93pKyN3X3/ihW+64MF4XgzNAgdaOTJP3zjMpIhAxweGQxE3Aw3qVxHBQscp81SA13R49dvw0awqp4izXJ5ZmR4eGunkmo6iDxvLColShw8AzT97DWGExPb66qIpRlQgIt/JsCIKrCkTgo0Pji8vHOacarkTkvbdZPnDRcL1faVTdQT83pSHPrGaS4jAirKBtBMDd2aSFWmm9oi9nDIBnzEOCFKFfpOuTiakb77z1xt2H52dePvD6y2+89vbxt5n2IGe917Cl94a8896CrLUs19547jA5On7+lvM2rFsfDLX/5IufaUbhfV/68q/92E96honW2NP9Aw8//ujS0vKNl19/3aYd6A3e2rf34MnDM2Uvq7qTrSFX6lyX2lgQBUEQt5qhVFVaOq1Dou1btl596RXbNm4eiToJggRcfR/NeZaLxojO0TbOWXg8wDyIOChgIiSlIGDJe+84q5g3cF5Ao3RwaZoa8o5xUMUYE4xzx6YnVkcqFBC0sm6I6bIKApWj5MD6NWv3L7zN2IoNhTFmnZ9bWtgSra1PHQO3sLCQlxUE6qIwSZJ6f2T4t9o8TzDgHqzmArIVXiNzQBC2BLyA5wjC0eaa0ekbr7g2r/KFuVPz83NvHz1+9MTxxeUlba0MlFKhUmrNmjVbNp+3ds2aieGxGFGFYq7srxodHywv7jm8/0R/caTdXrLZg999OO31V3dGr9mx893nX9UAyd239nS6d+bwsVPH33xhr83LPC8qrUnwOI6bzXYchJfdtGvt6unpsYmQCel4zAMJZqxRnM5JlOvfzuH7z/109A6kkAUxkpBKKc658d57MMaMtQWqUHDtjGZuvrukz6YxSSY5l6TZpg2bQ0R09mUFPKzWPFD1lXjzug308uPwvj6jPCfj/anTp+0qO6+1CwAAIABJREFU7wAHT6Ber2etJSVqUlmj0XBn9SfsHSDE2sNT+xnrsYQ/F4EDCBABFoa8CchFaI3Ljpeuu2HIbtjmL/PeexBjxDg4gZXQEpJBODgBrqAYWp1g+Kc+eu/v/MHvzVfmyw994+c+/O/m9JkXX3+FO7ZheOrCVRtXYxjIOWxLRo114RXrLkyu+hAAa511roZGSSgBnhX90XCoJsI5owMIBqYrS9GKV/YcDY1o5bboybuVjBicO2vhQJwERP1sKmcsGDFmjClcmbBWQcbALg/6JvIWnrwnwFtHzq9ds4av4Es8YyTOWQsYSAAb1qyNhEpREpEjEGMW/vjpmbNqPy+gtLaMMSJiUnhHQgi3MqfD/+bghXMr+jN2jvFWk6s4YB0CDkWiQaLmqpe6KF21KhjxcGddN/DwGtbCcsQC9YACBt7CVqiML68evXj75i0zJ4/e/9wT137o9mdefX5ueXEoHv74XXdf1t7aAHOaQhFwQoBEICy9JZKMM/C6Y2YAeGuGwiFjjS41sz5RISMJB6liuLNOE3+WWApG3oEYwRGYJbB34jFZHc7ChBCMMe/OIn+tsd7V85gcVWG1JdjaouYBbaUQw+2Oh/XgzFO9bnwgpAckGIebHBlLwmipHKx8yYKZys+cPn1OiclBHMQ51/BCSuOsO+urpvqwObtuHMGvuBcsW+HwfV/CQtrDEhHqA18QRbwBGVWwFlS5yhojPEUqSEgxoCZdameMd4wYZwEQxWQOm5l77nz/X3/508fTM19+6Jt79+51hImhkUumz+coB90iMEhGhgFHWleuaKimO9tYcoCAAuC5UgDjguIVNHfaH3CPIAhIijoepFYlr1i0ydUEJyJXO1Jqi2YdhbfSLT3bHPPeO4KFJ87rbMDFrOsZQXALXw92yKPTbEUirPNozt49tYFSsC7kIkXVQdKMYl7Ub91zzgy5M0sLdkWR5C08Y4IxUdm8qVSVWWMMf4d5/uwJ6SxzDp7DcoC8W6GRn31CK8rxFRuHR1XBOc+c4Z6USFjI1NlXy43WWoYxCJwJEDkibZ31hnGzWrTC6a2Dbo8C+drhg1ZQGMXnr9/UghxGHLYT7gHtizyTHGHc0GDGrcAF6r5iLX/om8KYihPFQRBAyGbMgKwqIvCV/MKVj3bW6P8OMwbVfUli54gbugYy1baUOhORSEJquAp6bnHBMXKSeRAcCc8V8YmRiQCKe3ACA8FDwFpAemsF5ww+goy5qktsV+NyCf08Oyffst6sGGKtAxPalcZZ9k5869m92QAaDvWIlxiB1QUB86i7TyuFvDPeG5IEIYlBWm8B4xx3EPVn5UqKYGW/dCscJUlMCaYgIniDauuGTcjn35qfCYOgU7EfeN+HGlAmTy3FXHCAwqQFb2AgGSRWbt5mZXv0HjYRygkFOA+foxAQBHKKF7AMHPAcnhg8HOOAs/xcUImnFWyq/z69ycGtBM0R1a19xhiH0NCl0d1+D5wRYwTGrGUgxcVoZ0hgJYDx7O4YKACMmLE6QZj5/ub1GwSxGrRonHWEtMhLVLnLGVhAcnR4NB/k7XY7zTNPxKXMURgYXhdiHmAoTVnCVfDLyM+gv4R0zi1lsEtIFyhfZFmPVcssX2TpstCpokxRxkwGV3FvGSwxJ4QXdXebwXlfh9k4OO1wtiOY9/uBpwT8nrvuXpo9k8RNnVUb1m6ImeLwEQ8E52DwEq4GuAEoNbISuSYDaQwvC2V0A8SgOSyDtag0qgJ5iayEzkCnXTbr8y7oNIoucMx0+wxzyBZ9XjFfuFLrEkavyLU9+lmqEGRZ1u12lVL12ZwkSYZMQTnnZmZmrHf9LPVVBeMiGfjKXXvFNSFkleUrp7LzYkXESiQ8OSAiNdLu8LOBW74mRNA5xRRn4KPtIT7LrfVg3DrX7Q8wTAzMw5WFkYwzxikITnZPlKEJAuXgBGzOyiVYB68Q1F0GCSkReOgS2sFwiAgBB8UIBbEcupuVzthIqEYUcZLOeCIwxorCFEURxlEzacKVAbG2arTDxqK1MQ8mWkMRlPRMSQUPY5GVmnEfEEmyUHzF4MoMmBecOYKFTU0GUYeC1bEvvoLOkEswy1SGdB7LDm5QzTZUNI+FhEKQW7J5xORI1PKgop8yJlQj5lI46DTPmOCccyElSqeUqj0UUso0TeuVZJlgxpJxkvEkbggwKRV9f37DyFeagqCOpmkgnJqYpHMzHzoX+Lri6ebA9NS0fEv1jWaCG1+dnpvDOsYhARBnYCwr82Pd0//ji399opw/OjhVMSNIMOurTCdhI1KR185pEwSBUCEXFMXx5JpVW8/fdt7q9duGNmamC+uklI04UWAEFKg3ZnhvOUhGIogS75FnWRRKBj4ad8bjkUFvNpLxhsk1AeTK+2eorPeSC8E8XOGNJDgY7QwYYxCW0HPpQn9por3qVDG39+D+vfvfOD5zsttfTos8K/V8t+iMj1dktLetsdaxE0fHpyb63W623EtEMBY0b7vqxg/uvnNdcypoJhzMAFwKg7zX63HOnXOSMedcLEIB5uEiCpaXl711knHHvYCD8ZEMO40WgUIZeLty0Apw0nCqLledlYxPjox5+07V+Nl76Mph56dXr2aMGW3CSFkyJ2dPAVSgVIgYB3HiQikXH549eaB3ItjQmU8zBTM2OioG2jjWKwpbau6YYUwCurDZ4pl9xw4/+vyzCQ9bJdu2ZtP27du3bNkyOjoaBEHApGCce8QsCqj+0q2tDCeK4gDeWWKJao00OsfmTjWDcM3olIKUJLWBcZ4kSSILGLjCa09ew1TM1FCpxe7ywUNvHjz81nMvfc8DlbeV0Z6Bce4IGmi2W56QZtmZfCkNTNkQx/NFw0xrepgcS3PPRlqy2dBAXg4kCclCJkSBKs0yIirLUjghuFCok8GcAM+6/RqjzIlxYr4ynaTZoIjgOIStrJAcHgIETysGfiIP5ptJwt6R7LaSIFiXziBmMTE2Caz0X4mz02fmNGzdH4XzxEUJG8ftVVvWLS/zE36p58yascmrr7vhygt2dWQjtCIAN2m5cGb++PHjx0/PzC8vpXlW2BLa6ip75cDrz73+UtxMNm3atHPnzot3XLquNS1J9FEslt3RoBVDGFt5h0A2SqAgzqFaQVNpigwfabY5yIMMPBgxggEyVzAYxoIFFISwQPH6sdeffPrpN954Y3m5V3dAZKCEEDIIkiSZnJycXDU13ByaaE1Ejbi9atRKVoJmMP/nn/mrmblTqS2s5daiMdykuv0lRMBUpS2D6GY9AEIIY0tnabgzthKa5b0n76x11pLzzHpFAo7GR0YFuIVhUHArkUfC1YYuwForQmWQBVwqIYHyfzN3o8apECc23O6Q8yTIes8YLSwuZiYfFS0OAYkKtlekPakRqRNvzanpjihSxpU3bGu8JQKT0kXgpNyW5tSVm7YLqRhkhmK+t7jYXX719ZdmZ08dPnZ89szpl/bvOXDyyAOPP9yMmz/9iR9f1R4fCtoFSg6XRCEHdfvLaLZKcAMWiCDyQlkKeUBgFazkXBL52nbjnBCqgs/hvrvvkUe+/Z1Dhw7D+VbSHBoeFZxfednl06tWr1u3YbgzpEgxwMKScavFSF/3nVTzGHRRNSH7y0uhkFVVWauFCCbHxhm8gA9JBCS8RAV3/ORJR5BcVF6To/Vr1no4ARLESl8mUSw8wTjPHYExjzWr155NIPFipbMFoa0VgtdXJAHmvRXEG40GqsH/GwzNQAGTCWvUMczWWgn0er3eoJ+124JYAMWAOEwq6M0XbHv4wPcG3YHLnemWR187qK7yLcgOVARqMMUVjHG6slZ4z1qrW+2yZbavOc8AC+i+vP+Vx5986uChN08szbar/Pf+5A8//uEfvO2i3SGCXn+BZNgKm0mzNQ+qICsUnEQsQmYccx6AdjZgsq7OJBETwXK+eHT51B989q/m0m6eZomMR9qdrZu33HTtjbvWXdKtFhMVx4jprBaZgwWCVKFbRnoZhHDDaJxaPNoofQ6rwGBMOwzXjU2GIGarECFKEwRi3ucHDhwoyxIKUkpu/JrpacDVKo5u2R/pDAnOyVfMwztiRGun1wgIWVtvJYP14BBkwWuemPcerr51x2HEcuKOAEhHrB41U11ciQhKeuIM2leW/EAPBmUWkKzJZ6VzJdMcYuvaDePNzpzrinYjAs0eP6F96ogpxOSsrioulWRMcma0N04zzgMpPLCMfgJ5y7brb9x27b65gw99++FnnnsWzn/685978/L9H77jfZubq70t+ulS1GhzkID30Jy8EALOkwEHGkwxoDA6K9IwaXjglcN7v/ntb/V7vazbHR8Zv333LbfcePMEH/EwzmXTakSCcTAPYo4YI+bBtAOkkgKwvkx9wPe98VpWpgOvm3HirGuwYBLDTcjQ1VJ7bYBu1Tty/EhRZCYWSkrm9EhrmODrXpm1Nmk2a4Cnoxp/IsdGRlRtsly5RVpwzlStks91FMWFKxsstjAM4BV1ZNN0q8DJ7Vu39/Meg6hQVbok2PfctDsiGJuJhHKeP/bCo0v5fM1m9sYHiDlo29jaloHJu6OjUa932rrs9X2vzi3PasAypUPV5Vh0tu+8VxSESjLOjQlgJhGvQ2cUYhLx9eMX//yHP/FH/+V3pjpjWuvHn336uy88dWhwzHOhGqFBHiFrIAtRMbKDQU9r3W4kCl7B5umi5WWQRAvovdo/8IWHvvbU3u/NnDh+1823/f6v/eYP7L5zjMcNoAMZV74FFnkfWBdox0qDXDML8BqYYZwreYAlLD303COLIjPDqud10EjuuOm2BIHp5YrFMKYSbg69OBh+7a03wmYcCp4uLrZFfN2FlzcQVqYsrU4aQzuvuLJXZEGrUWnNiQWehYxxGG16BOvTFErg7BZXzyi9Z75AKSCqQktiMQubFCvNLznv/JGoU6dpJ7IBY7et2UBZkYTBIO9V3B089lYcNXs61c6GSmlUHIgN37n1wiQOF3vzyUhrYNMHH/9O0mnPuYUessUy5UAseMDJGG+Ms95Ya5VnIUQIFnmeQLQQTKih1UNjv/JL/2nVqmnPxd9+6Qv7jh7po8qAnhkQDIeuL1+WmDs7hgAgIsmJD5Af6Z/608/9zUy6LJuNj9z9g9fvumqqMRZDSkcKpMBaIibryHMQIy5EIEUgHbwzFrbwZHJmCerRV59KUQx0xjhvNpvd+eWLL7hEQpAjWA8pmJAS0b7BgaAdg3nyiITqxAkHSTAJEXEJ2ESFW9ZsTOeWJ1ojVVpyxsbbYwpSMA5nSXBoC4YV3rdjzngDsAqawMssJ+1NPxOVbTO1a8tFE2g1PDW94ABZd+HGrS0eBU5Aeyb4myeO9lBmTlfWcEBYROCJiN51w7uyymaOZtO+S+IXD+371rOPKBZIYDKIEu/ZoPD9XDonBHNCsCAGcQYhIJnh5BgHixGNROPbRi/48A98hAdR1B761Je+fCxfeLtagGiVEAbCgGvilkvNRElMg3I4YtEZkxrIr37zX/e9dfjw8ZNXXHnNXbfftX3DRU3EHIzZ2ulCDmSst9ZZ64yF8agAzaiSlMIMlOuDXsmOfOOJh1NTJTwMcmPmeldedOlUe0qDEAcVLAjGGQv3wMPftt4VVakrK4TasGFjCCUhmIcEVIXpeOiOS69Jlkzc94Hj2pgKOkflGGlrEIbeWazE1jM47jVcbZnU0FabWAZlL29AXLJp2+r2SASmNIgUeQQ8mMLo1tUb7XLWChoQcuDso3teQBAVXgMIiAu4GOqC8fPPW7+NIA0LEMc2Cb7wjX/Yt/AmA6VVrxh0VcCDMBCCFpaXFvOeATgUB+OeuBMoHTkIIILMkV66ceeHPnC34EFh7B//xV+SapQQGszWMiGSddKxBzMgjyCDKR3emD38xJNPr5pe3+kM33rre0ajMYHAAhwyEBF5YYzzFkJKXidR85WsTsZAjCGKU/CjWP7Ct7++58Rhkmqk0WLdEnODn//4TxQoDIir2EjmnM10OY/lF/e8UmkNMG8ts3TxBReFCBQEs54smiQnRPKeXddfsWqbn+mNNoet9W++dbiC1XBMCTB4wTyBWTgwWO4tq8EWbHZ51nuKRCi0Wz8xffuNNzcpDABUFoWGNomIJMzVWy+xC3lbNQvjkUT/9OhDFoHhqKwJiLusZN6FkD/8/nun26tH26PdNHPNcInKv/za558/sweK8QZgCtgSuoziIIjCWgjMPchBeRZ6LjWkRQAMo9FA+K7LrueOtdqdZ1986UzVH6ByqHF8bMWq4tm5CV+mqyE1et/X/kmpIB/kH3rvhzYNbXJgFh5gElwSF2CCuBKyTKu6006A9F4a5wudlmkKdxgL//L6U4/ufalUTCipl7O2Frfvum6bWhd6YeA1UHhr4JzAsYWZvquc4kEQSKhExRdu2ibgGVzIBHLLicnMbG2s+diNd25qTQiDqtJvHDgYoEGQGmScMfCewKw3DhYMDs7AA7Rv/0HySAeDOGxs3XTejjXba9EUOAdBWyPBSOtdmy+ciDuspLzUlRJ7Txw+hlnOlYOVhIC4dJx5fXV7xwevutUtFqR95Xww1nnhyOt/8Y+ffXn54BlWVBGlPs1QSqUERGlz7z0M4Gq6KTGCAkIgBgIggfrAe+6cOXHywu0XfeW+r+bQZ+t7EiDmweuJCFCgaMnWop4/cOBAIFVvYWn3tTcy+AgihFjJyfNw1hI8MTDJPJxztqgKDQMFHkoKxGvLbz346lN/98A/D2CYkibXemFw/uS6n/vYJ3q92Qka5vAOyJ12QlScnnjthYEvS2+tcSHJC9adt45NR1DeaiE5GIdH3s8E6Narb7rthltNoZ3F20eOaRgGCbBcVzKU9RinruXIAyW0h9+zZ4+1vtPsXHHZZVdddRWDAFgOg1BAMggOICa1cXTVdduvMP1SiKBwxsbq/ue+W8Ayzr33QRCGTLQpboPu3nHzDRsv3Ta6lmnbKwZ8ov3Ekdd+9VN/+Nnn/uUQlvIoLAK+aAaFzwQXjtsK1tajT77CKBEeHN6WvTbUlZdeOtpKdJW9/NqLOVIPS7AcnnvPyXHY2g1vXelhnnjm8bgR6Dy/YPPmNo9C+AaQeATWMV2RLpmz3mvtKhZAc1cJV4aukOhDn6zmX5o98JXvfvObTz585PRJpVTElOnm122/7H3X37Y5Xh0XvgFE4ICWIihgj/bmHn31+UWbWe6LPI9ZsHvnNS3IFpSqB6Lcg4FHgYGTSK684pqrL792w9oNs7Ozrx17o4LXgIxCtyJ/8fWov57eaw9/9OgxWLdjx45b333b9tFLBigM+JIvUzIpq4ykwpUNEXZY84oLdiIzzaipPWQzvv/x7yygW0DXHQs4akCMIV6H9v/9w//xovH1cQ7KK+9tMjUyx4pPPvC1X/7L3/3Sqw+87ZcqwUsiC18RpVL3RTXgZcl1yauCdOoKwIeBzJAODbfCZnByfqYkbeAqGA1nYAy3jhnNjGaVhmZMnNSn9h9/s+JaNdXFl11SoQghCRX3RsASWSbBFFlBKa/mkc6hfwr9M8hPovtsd/8nH/7qb33qvz+65/n9R96aGB9XGiMsjEv6yHvvvuOym9P+8sbxNbafJoBwkOBdZPtmD89k8z4WzU6bWRri8RXnXcxQSSDkEmQrFAVVstXMwOaRN5uj99517+WXXFalxSsvvtQzfQ0DsF6ROkBwD52XIgoURJHln/z7z9my2rhpo2TygW8/NHPh6Z2bd2hUDVIMERc8AASTuUkDEV689aKEwqQ5tHDmeMZyPei+/PbrI+t3jjeiqiqUDK1GlWVJK+AU/thtHxofHvr2K08cXjytI64DIRL56tKJ17/66c/e9w8Xb7zglitvuvT8HQ6WgxRJAaZAjMAZZ0CGnkSQIlOIwvGkWrZWVi8ee2147RUSWoN3kQ5EKRtBTxQ9FBl0Kel7R/YUyvTy9PJrr3JAH/0OGoY5bU3pKiYkQWQwXWQDaIKacQtPfu+Zx55/5vjcSceFCKOyNCMjo6bbZ0V5wZZtP/Dh91y2dkeEQIYSpW2GDVigKhHxPsyXH/x6n2nRjOYXFxLPb7v2XROsjawM4wTw/SrNmRMsOY0lDd5FYeAz5JddcKmbGzz95DPvuvTa1vrNIcIaBSUglSRfaQ0pnHZTo5OxOnRo34HDJ47lVr/wwgt/F4Sb1m689eZbLpm+0KMYQhJYNyyaBrbdaN1z191//cBXva94HDqJB5/69iXrtyRQQqlKWwXeTGJ4ELmLhzZN3jqybcPGB1549PnDr88t9V0chmHEAtUr3LOH9r5yYL8iPjQ5NDk5cd6WLedt2LSqM9FAyOE9LMAU/JzvFrTgW5KPNQa2ePHoGzvWnh9ALqHqBXoQWh5Us667DqyLbNYvzLO0W6VW4ODg2LZkXQeNGQxCMMttyUyuewtZ9/jsqRPzp17ev3dZp/O95cV8UJBlDaG9M2VfatHh8YZVm7av27j7iisvHb8oAJ+ZPbFpZC0ZgKNa7rXGknlUT+57/lhvthSW6WJ6eETkg2t2XKFAQ/GwcSazZRkAFO7Jjuw/ceyJF58/Pn/m5LHjkfUtGQZgq8emRodHJQINHZJgAHljbZEaTixUBWgR/T1vv/nym3v/8cF/TV1pORlyhTEjI8PXXn/dLVddd4napGCF9yGFGv5QPvOLv//r/chlQudpKvvlb/3sr9y56cYhxAosdBwMaZrnRV/GSkVBH9WJan4mX/rsN742ky6fXl7oZTmzCLiQjnvnKGSeHJyH88LzgItYqICzZiMJ46CEZkm47+ThPvKUmzWjUxcNrdNpOVelx+ZnSmsCLlZ3hhtCSSkpVM/seTXqNG3lzlu7nvULXvkkbJSFTtM0L4s6ZLmqqqxIRaCMs857cKox2kKISESr26uvu+iymy/duTYaDeG5Q8iiCJG0xD3HQEMgTexp5L/0md99+uTetEFOm1WucdOGnb/zkf8YwcfgBFTAcT//3KE933jsO3PZ4OSZBS4VUh31qhsuvmzXjku2bdxy/uQmgveF7oQJ4Plv/9r/5eBVFHl47XVI0WRnamRqZHx8LC+yM0vzYdKIOo2jZ2beePvA8dMzE1PDaxurBz5rUENDk0Bhyn1vvgHhvPDWm/5gcNHFF8UUxwirstTOMM4aYag4Z9YJTx3ZnAzHd1980+YtGyMZcOs5UT09t/CVLY1zdcivZ8xxAmOeYXF5aSntLQ26JxZmByi1ogJmfn5xcWZhfmlxtr9UcmcJZVV0u93K65NnTi/kg4Wi76QwsPNz82UvM/BvzBw7WSwv23Lgq9TbwmntrAPiMGYGwiKwiKxY1Ry6fvvlH7jp9vdff/vl67dvlBNtyACMKqtEICA5OLQnwRHzBeQP7X3iX155rEtZFCnKtVjU/+knfmFEJW1qDKoUPHj+zN7H93/vc/d/9cDc0bn+UhAHg15vMhm68+rd99x65zXnXz2WjJYmi1kQCCnAuIeAkkyviDKLQZ9CHchoPGy+7/Jb2q1Em+qVt/bxkcaajdNnsu5ze18s5hZGfu5X10ar6jC7JsXvve5d//TNrziP5njiW9EzB16+//nHPnbl+xNEBNNQAYPnIAIHmALSqiiqrJU0rm5vu/zGC9Ib9Smcee3Nvc+9/OKBw2/mKSPGPGfWu1IbPchKbWBdM4rA4bjPq8zEorQGIYNFmRVCRF6CMSIGo72pqiotB2kWcQ4LGNjKun6hnS2djJstIxhzZMuiTEtmXFMELdUo5/odFW5dd97Vuy6/aOPWkXa7LZsRYoJ00KZKoVSIgAeRNraqchk0FvrdzlhnCfnB/sm//caXy9BUaRHkaFt+1Y5LLmxtVoAD46r1Wv/QX37jy4d7M3vPvDU2NR4bjrwcUuqyTVs/uPu2DZ1VzlecWJFmQ+2EwVVlFslIOIdcG8kYlzTcHHZwDm6UtTXcDVuvYILp+83zb73OqYrHW2EgDx058qkvf+6j7/vw9vHzE4QEMxl3PnjLHV985D6rRR9+4LN/feo712y/shXK1eEQszmcL52tnBM8DFQQqzhWMQHWIfdFSK7BhtZtuf72LdcBZGG6rnv01KkjJ4+fnJ3rDfrOWE7+zOlTdfU58PlMtjjTXwxDNTYxtSEYQ+n6KE8uzuqqIgpGh0c4Y1OdsWi4XR480FANUxYbN2ykxZyME3HTCxZyGQZBO2ysHpvYtmHLhqnptXIyc32qzHDYTBALeOO18PBVScRZ0KzFOVmZK6+SqAGH1mjnjMlzga88dv9b3VNa8iBQxZnlzZObPn7X3QO7vJqvmtPLXgZfe/TB188cOWmWgtXt+bw7jECk9p7dH/jR235wGmMBxMBkoQxHkhaDL/O8GUQAhGeQgdLOkheM4IwtygEpHspAA9vWrrvxyqvn8qWDiycH86UzZnpq7JlXXmjELXmz2jV+vodRHh99/4e+d+Sl/YOTS0UWjnXeXjx1/+MPj+y8Y3q87QapShpChgyUwafOSEvSsgYR90goTGAcygEVmTBgFCNYxUY2rB65cvX5uTcGnog4WABZc4oWTe9bTz/y0HOPL1XphubEL/3Aj8c8zMh84b6/e+6FZ1tx9BPv/9gl6y+uYE6Zhd/6wz8ozmSJE7/w4U9sbU9PYbj0XQWmKOTgFrqoCu9JMemyvMGiOKwRSMyYilmumOBMwNmiKE1AgoIwSJRhKAEOz3Gq6B3MZh546Sk+0erppZZUIVe7L73yws6WQmee+8yYB1987KGXn56PKtuU8VCUH++RlTs2brhu24WTiIrBsgw7IRMCYDyyznDGGGOwEM5AKmIQxlgSHIwCESgpu9lyM47Xy6lrLrzk5f17loq0ivigzDOrZSd+ef/r61atXT+2epJaioIC1e6r33Xqka93jW+3hvIi/ecHvr5rzbbVIyNrmiEYDHzhrSERMKEYJAP0WUQaMUa8RTJmgiBIE4NMOBkGTd6hCFu9AAAgAElEQVQCtdXUwVVgBhgW7VHRlKlnpRsV7XVilQTTQMeotpZtile3plqIPIQX4EtVi4uQ5EXtLU0IYwZTouXLCt5LSZxHTgREHMRYzGw9MfbeOcvAmVScgIGB4GEYF2SMt3BeQDJJlfPLpoyS5H996cuVtN1yEA01ivnejtGN773sFu3yMTl2bHAySIa+9ODXTpVLg8AJpbqz8xxiJEg+8f6P3TB5eQJhpAqFcMAgHTQaiWTSclcWRSAjJglkwTxIcA14xlkQePiIyQgshjsvXvPvP/rTa6KxbKbfEk1NKASC4eQfvvWPh+ePV2Cz6EcYvv3Ku3au3TWSNd3xbDwZNiH+/P7PP58dOcFcF6IH1y0yBRYCoQfTgPMrnTCvwQmckScOxiiAk8wIZUXDykaOuLBNL1pQgWUhhINrsERWvOmiyEiNwqCQcFFFE/HI4HSPShIIPdBEEmZsdTiiBkbCDcpeQ7QrSBs0TBhVXBZghklPwoMV2tTpIb08ZYIzwT1DajQS0U27lbESgipPxnlBXZsWslrQ81/85mdOLxzvLZ8R3CetZpWaX7zn56f8qg4bruCLyP3qX//GnF90bRIxl56wUE659vUbLr9x8krby0TFoiCsleKtRlLb/5QIgjAGI/YOmCwcvF1R2FEkQwJTnjURdli4+/LrJxvDJteFda4R7Dvxlg3YH/zFn5zEnAfX8AT68bt/eEoMyb6TBgjkrB985qGvHShOziJ1EO2oo0BWG51XJGuFtvNee0kQBC6c8Vlaao/KW1dfaSrPtGMasL6/3K3SnIELQFgoy0QBu5xNYGgSbWa06xbolquaowmPNcoGgiaCqXCI96pRanQQTgbDHsbCWe8JnINzcAFmjO33B0oKXemyrFpRw3s/Pz/fTwdSysXlbnu0oyQ3pY4CyQRfKntGsRTuiQPf++7LT2auiOJgqNE8+fLeD+x+79rOmqnWqHHOgz/8wpNvL58olfPKM498cTDVWTXG2x+/6wfLKh1tjZGp2cb/No+nVgGwfxOZey6lB5y7sqrt0hFTN193w+Y168u8ClpR1xSdNVO2oY7On3rkuccjJIAdQrQxXP3R930wcmJxfqkzNLxcFE+99MLnv/Kl5WLRwS6VCxaVkqzyGhwluZSsDaSRvJtnWV5KGceNhCT3ITcBWQUfkU8kmsoLH3eaSatFQGmLJIou3LJl1/bt29ZvytKFEDQlhi7bcuF0MjoVd9oIVmEogJfaXLB648bhqfMm17k0TaBaUG3wNokExIx2ea7zXDg3lCRFP+PWN5RSRMrRqpHR0ThBoRsyqou9gDMGb0jn0mZgj8y8+IVH/uXQYH42640Mj6Unl3ZtvPiHbvnARHM4h1MsOtg//N3nn1oq0lxXUkqdlw0oyswt1960TqxOVAJP4Oz/b/Yqe2fUsQcRr9OpFdQ0n9x14Y7XTry15J3LemxiopcujU6PffVbX9+xaevFo1sjiIVi/r1X3Lzv0IFvPv/ooJe2h0f680tPvvbCBWs33nnDrcNBkppcCoobUakrSK51HdTJoZRzAEjD2bMq6lqPvyIDBzMwmS6dYG3e2L3z2l2Xbq+cbfBoEu1Kl8aYD932gVt2v7vQVSceTpE1EZOMf/bHf6rdalVpPtIYAqx3vsjLQCkhhBIc4vvZmo3mSjxqkZdllreHOwB0XjSaTT0oZRxA8OV0iTcSAj27tOfT99/38unDzdE2rE6X06hgv/7Dv3gR1gXgJ5dn2p2Jf3nsoaMLp6gRFIN+BB443gkaa5KhO669OUc6guGiKMOaL/N/ihz87d/87Tq0yJ1zKdS6bGNISMDnJudcFTDNsc7bsyf2zx+TkyPLZ+ZkI3bG9rs9lOami64xGIyJ9kJ37prLr3t+/2unl5dNoESoRoc7L7z4vFRq14aLGXO2KiOusjQNw7jUpbaOCcmZZFwW3vbKnAlZs7I9HMh78g5Gey1JSs49GQejwBqkGkwF4ArSc/IExqTjHoILkhyya3qeIQiDmKIwiAysgDCwkVKcs9yUgzKrYC2n3JTLaU8EUb/MwLgKZBSFxnhYBEEAD84AwfIyTX3plHijOvrn933+ybf3iLFWSS6SoVvI7t191z0X3B7BAVSFfl/v7S9+62uzpo+mqsjB2gRBQ/Of+uC9lw5tbSIIwCIZW2NqAdr/4dn81m+DYN9BomHw3JMrKxICIGM0F0GGfESM5qF+7NVnmxOdrNuFUipUoZDLs2fWbZze0l5TmHQiHp0fzF95/XWPP/tcryoro8GRVdns3KxTdvP0xhZvGGeSMDKVjoMIHqWpCtheWVSCh7JRovDwboWi6ixchqqv07n+UsU154qBWTizUuchhyUoz/gA5fGl0xVZL8SRpWNJo22BEtVS1bMcDMrCz/Tm3p455iMWBAmkKrnXgGdSBPEAlRKxZ6xXZlLIotJKCuIwznvJCp2xSDklnjv92t9+8++eO7ynbAjNPPNUzvfvufGOn3rPxzqONyjI4Szk//jq3xxaOrFERS5snDTy7qDl1EUTG37ilntH0VAgZplgoqqMlOL/a914Bk8reVIMqBMcaucIiAQXlkFAMrBgJDpw4tCR429DBTrPVRJneZ73e2dmTl135eVtFlmvh4OhpbR39bXXPfrY4zyUp7qn/5/2zjzIzqs8889Zv+1uvaq1tDbLtixbRrawhRewicFBQAJZiGEmkI3MEMJQIaFIUhMwmXGYbJNJYEISMgk1YYxZYgwYO2AHhDcky5ZkybJ2S9ZidUu93eVbzzp/3G5JHmxSTjmT1GS+utV/fLfqdt3vueec95z3fX/P0PjYdGf2wOEDYRQOjg5wh4QFJiskDyTlWmkNPDvx/DMnjpah17wqaFnAZFAZVBvFdNGdzOY++rt3HDh1NCMaTUGEVLApyg6qLrQCe95Off3RB7/4za/tPXFk8drlI8myGfQUvINQjBSwp+300dlT9373W3fe/cWpskMHY13jbZSzvuiQqouy56qeLw+fOHbPvV+Lmw1PUKvVNOA56fqyR6uC+t0zB//663d9Z/fjbLAGTossW9oaWb9o9X94x8+uIovC0gVCzqB46NT2u771lSKiZYDSVpxxXvmlsvHTP/zjVwyvrENCm4Qn3bSI4pC+tP8b8dZ7AkvOWyUxOOoB731VESHASbfKeRBP5jMkTh6Ze+pjn/79noSNZSft1GsN3quGKvbJX719dTw8xGrWGMZbx+3snlNHf/sz/xVj4fGzz422RqVGNTH37jf92Ps3v0cqNeiiRCY2VT4MjGSPHdr3mS/f+fzMRNwkQcgZ567fZGRNp9drdztCCEKIECyQUkoZcMEYY0woZ+c6XW1NpRWASutFi8cmJyfHx8eLopBchGHoten1enEYnT5xMuJhICRhFJTEtUaz2fSeFGkesCCf61DlhfF/8nt/WBNRg4YVrAVSVBxi18zeP73zM7uOPB2MtrTwRVmONIdGZfNj7//ICgyOoRZWXkt3lMx+6E9vPzT7fJtZOdxs97q0sGO8du3oRX/w8x8dhjS9fLg+pJTLlK7XIvbSziLsY7d/zJMXeI3RPsUDhND51K0QwgOxiBkIiN6zc6cypltkLgo0tSKUZVHu3bHzuo3XjMrBPs6mQZPBemv1+IrtO7d6Rq2zJJA9q0/NTM0UncVLl9SjJKaSglitiRSjQyMFc88cPXAmm56pOrNFb67KOiqfU3kGqySltcjXw4JhqkhndZlS33bqbDrXK7OJmQke8cGxIeW15145VZrSwqRFL63S0paFyntl2s47QRyNLhrLyzJVJRgttD59ZnJmds5512t3up32+JKl77rttouXro5JUPmKEJ4BZ9D7+yNbP3f/3+48ul+04rgWk0LXNV0mm7e/90Pr5MoQTEIyLqeR3fnYV3afPjCtMh8LGoVlLx+OW/mp6f/+m7/fAm0hbAYJPKOEilC8oEn2RbT5+O14gWEUzjk14VzbNvoe25QAQ7xGGHY987TjJPWaxjLPM8ap11ZSdvWq9SGRRpsGi4lzrTgeHhyYnZ2aPHu2glt88eqjJ44/O3Fyuj23YuVK52w9rHHJemVOuVy0bGzp+OJTZ44zTpVSVVl6izCMBloDIyPDH/zgrwwNDnXandm5NmM8imOl9OzMbBKINStXTDx/inr/ztt+asnYokP79w80G1WRM4KAc1ib93pGqeHBwTUrV/3mL/1GXItmZ2bKPA+4jGQgwLy2xLpbX3/LO3/yHetXrXXQpc4YoZq45zD9zT2PfvmbXz8y9XxzbMjC96Zm6o5f2hy74wO/vjIeaSLMi1xTf6bozNLy01/97NHe6ZIYS+EsJBhN9a0bb7xl3bVNyAZC6hgcztmQ/wBtiJovhcJ51zl/vq/jAlKAA6glBjDPZZMf+pM7dndOdYZFFsHqQjBZz+wiG9/x7z786tG1A6g7rSIR9Qto79zy1c8/fH+3zg9Pn26uHO/Ntd3z01etuOwXNv/Eres2jaIuwHpVmmtTr7Um3OTJM6ePPndsdnZWBOGy5eOr11w0Qhd5UAv/bH7se49ve3LHjrMz04zLJJDUVrrIr7/++s2bNzfFQIZs7769DzzwQJqmWmtjjLU24GLZsmWvec1rrt6wcRgj/R7rTrdz/Pjx06dPU5CBgYFrr95Iweo8ThBRoPCZrVQRkju+8BePH3umZ0oI1m63mzK4ZHhJS9Fff8/7rh69WICdPjs5OLqsAzuN8r99+c/u3fNNXSdECOM8c7zFa3qy95/e/+EfWrFxCHIQ4TxAD6RvzfSDtNHendNmXhWPC7wmz98BAOKUKnpC/c+//9qffetL2eJg0me8GeiiCBUGtLgkWPSpX/vdFgJZITCsmSTtol1GfsvhPXf8zafz4fhkPhs2atQ42snrirzlqhvffuMbLl20YgANBpyYPjk2vEjD9hOd/ZFq4Y23WutAxhxBAVVAeYCAE4Cg1K5gVEQIKDjgzv2tUCgYD+tBACcRJohLVBKBhASchemZlFIa07jfaO+AWTcX05iDf3fnw3/ztS/umDnORhuOQAgRUVlNd2+4ZP2v/pv3Xh4vpVrFIkitmqHakdpffe9vv/zIfWfFjAkcI9xmWlg+QOLxYOhj7/u1y8LxBngNbIEYBE/J/zkCvm9O+yj6Teh+wYqN4PyOh/TdtfusEAIQwhihsrls+Omjh56bet5LCkFslcs4Mkr1Opm21eUXXe69q4d1o00gZEiC0aGx173utdsefazopUarVqtuiHOCPHXw6f3HD9cGG7IVgLrReEiAhWDMOVLZwKIGPkDjJgkGaZJYgryKLBkVjQFEdYS+LBImh2mDWl+l6XAwwOHPTJ4eqbW0KYk2IUSLJi3UG4gYYKpihLeEd6bMidWC0hoLA8IcTOGLru1p6gVJDnSP/vU37rr72/c/1z3THB9KizQWgbQkVOQnbt78vh//meXBSAQWMJkZZTgzRD408cQn7/ofaaC6sqpMQUB9oWWOhpM/cfObX7PyVU1EARgDXegE9OdMTF9Sm9s/fjsDoaCEkIXWQQJC7HxPMvEvcCkjmnhNQHg053rb9+wIG1G3yngUeMBoMzQ0vOvJnatXX7R6ZLWAsNQRQgnhAYQz9tYbX9eePHN2YqI9N8dCMZu1o+Gm4u6hrY/sP7K/3qo3BhvdPHWUhKwW8yjiAfMUlUZpifaUBIGMQiJ0qbx1UvCERyEReZ7XRTIYDhqtExaP1IYkRJ1GCa8lNIKFM5aBxjSu8bjKs4aMExGGXHJCnTGMUgHBSMBoeLQ8fdeWr3zu7+55ZuJonlA0g07eGWw2TDcfDho/8yO3/eQNb11MBxJICuZBLGUdqKM4+/t/9akZn8/YrgkdrE7iBiusLLBmcMlPv/knl8tFApQv1DMRstAA7/0CmeElYoF5BsYFrBMH2AXD03OskD5vomt1xZDDsGYwMTc51Z3LVJY0anmvMzgyPDlxZmhg+Kknd2+6ftNctzMYj3giUl2WabokGUgsbli/oRVGM1OTPVPQethVaVelpFmbzXt79j29+9D+tVdd7XgASANawmh4KgQPQk+Is0476yljkYDgFaCc06VuxTVOuLNEQlR5VaQFJ7xMS+KpYFxSzqiEo97BWV8PI2dNWZZKlYxzzqSCPlvMnsyn7tv5nS89eO+2Y8+cqNqnTXeOVDpkg3HUOTWxad2GD7/3A68bv8aXRWh5wuVst8eCsAc3C/WRP/zo7uMHw6HY13kVelCSiIRmZpQ3fuTGN25as6EGwdFvVwYhhBIPQuAcvAN9ySia9HGe5ByiFgCBXfCmmd+N+gWaE0FJUcKX0DPIHzn55O/8+R/M8oIP13qu9NZGPFEz+bgcWNEY++gvfXgRH44R1BFGsK5IG1HsYU6Vs4d7Zz7x+b94tpieQuEizggVfcxTqkISXXnJFa/fdP3GtVcuxVAEFsALh4hIagmZb2uEXfC54B4cMAbWukBSAEaD0vmvbC00PGWkXyNpvCPEAOjbSFmQtu8eOHFk/4ln73nwvpSbaZ12bEWaUTjYLFyVT3VWmOjdt7791utvWYRWDN5AzMEqq8FEF9UJO/UHn/3krlP7yYDs2mzOpBiqIc1im4ip8qqhVb/7wd9aJFo1J/vddAR9x27C4GAsnIMMXnDY/IJzgY//NjnnePZC87M+DI32jagXXs5YD8MoLPRgs3Vy8vnnTp9i9dCFwsIZXcpW3RJ3+uyp05OnVl+2HMTxPupBgIIST0MaLkqGb7rqhqYLOqdmbKfgQOVtQaxp8I4sZ0j30b1bv7N9y5SaYQOMBIRR5okntA8SJWzhFJY4iHkYBhg8cRbe0/7b82wQ66jTxBl4DVMR1UM+jXYb5QRmHzj82Ke/+rnPbfna1qN7Jm0nY4ZGLAgF1RpZ3rD04mjkj9/3O68dv3YVX9xEFIFrXWqqDUUBvau974sPfeXxZ3ed1bM6sEZ65TSMZ7zGpqsrRla/cf11N13ymmHSUHkVy4SgX6tNF4imAGELrJ8XPRfwL88ezmrHBG1XKQ2CCbQffnbnX973hcO9iTbJyEgDjPq0YMo1IQZZvEg2/viXf4/DNlFLIG2RN0U95rIoKsdpxu1Tpw7e89gD3z2wfcqnvim1dNqXZZmhkwc8Gk0GIs2X1YavuviKd2x+ewQZIQwRMDDqvXPw1tVlCFh6HkvtCaiHL63y8zwt7kAqmAJ5z+aa+W0Htz+6fdvhU8en0k6qK5aEzVaLEOKds2mh06rG5NrVa26+/sYb1l477heP0MhalFkWRpwJVsGewdzRdPLz37r7/ie2FNImowOZq3KVEy6oqLHMDRb8svrSP/rgx5byVuxkTMW8CdMCfEvAzAM0KXupcfOytVGllqHoljkNRRdqGvlffucLd235umqJHhQJGSMUhZLGhxostatqS3/6re+4ecNrh9EMQaoiF4a06nXjUFKrQVKobWd23/vIA7sO7e2qnqU2rEeEEGOcM7bXy7yyA/VGd6Yz1GitXrJq7eo1a1euWb1s+VgykiDuocvQR/dSBtKPmC2sg+9v1Qqoqdnpw0ef3X/gwLNnjh+cOa6El0EUJjGXoqxUnmWq1IFlvtIDPL5s+UXXv2rjNes3rGouryOOILRSzuhanDiYOds7W84Vof/4J//Lc+nZGZfahGrq8jIFJ7VGC1q4thpz0S++5Z0/8+ofb4CVnXSo2TIe9jxC459Gm6q01rsgEmfy6ShuplDbZvZ+6ot/eSydfr6Y5vU4qcdpu+uUHorrCWTv6Myy5tjbbn3z5hvfOEpbLcQB6OSZibHRxYRAAwUqDZqhePLUU1t3bH9s+/cUMbmqFBxLJI0CDaet4UKAeOYpt44a5yvtlfHWX7luPaOCc845ZyDGO2tt32IgTdNut1uoihDCOCeEKO6K0BtBrdJZljvj62GtEdRiIpDp9avXvvaqTa++5IoV0ZIIlIFoWzpnEpFY2AIlg+yh/Pu9D9+95b69zz9bhr4KiZWOcArqrbXQPtABS82tV97wm7d9oOnZGGkS7ZhnVDBLzgEZPYPhfsFQ9pXSxjuUysiQpybnXObQM8ju3/PtP7v7c3OkpM1Qc9LJukEQREGQTXeX1UdDy7OpziWLV737be/cuGp9BNFEYrwKiFSu7BU9mQQBIgt3Rk9TQe++7+tbtj5cEkeb0WzZm616FbM0FJb2GchOAJQQQQgFTXtKEME5Z4z1EZzWWuudM44QIigLgkDywHtflmWpCkNBBSeOeO0bQTKYNLmGbue/8osfWDW8dHm8tA7GAWrBDBy1TpiO7woSAvRg79hXHrzvkWeenNZpMDYwkc7krpI1SZyrsowRNpq00lPdy5dc9JGf/cCG5sVNiHK6s2RoTOeViAJD57Uh8AyG9Tf15JXTxvkFRhXDdDod15oZqkm0P333Z5848vSx9qSvSySBgrHewbgGi/KZbjNsNHjECly7dsPbb3nrJaMrW6g5qBgBASjcTD4NoBEP5KhKmNKb/ccOffWB+57Y9xSJWWPx0HTWrqCU19obB0sZoZRSSq0BpZwSDkYJIQ59hLIPZWSVVmXltCUAp0xQxgiPKOfgVlkYOz665PqrN91w9abV8YoYgQStXG4znfCoFUkKVEAbbQCn7NQDD397y/ZHT3Zn8gCF9BlzJOJUCme1zXNSmcCRGmRLx79828//8LqbEpAhJCh04BgNQwCO9qe1PnG4b+kKgldOG+vgHHSl4kR2005YizJUGjhUnPzSg/d+Y9t3UmHFSP1s0TPQQ2Mj7anpRlJzubG5rZFQajIUti5dtupHb3nLkoHRZhBDmRoPWrRGgRwlQ7iwofIpUgt7YvrkE3t2PvrE1pJUmVOFqzJXKRhDvCVgTMzzWr0HZa6/gQDyNA9lEMkgoJIAXhlrjNBksWhuXHvlNa9+9cql44msRZABpADtVJ2BYJCC9yNsAyijOradBtkD2x58eOu2ye50QVzbq0IS2gwrU4FRaAPjWlEyGjVMN8tOzPzsm975nlt/qgbeRCS0jVmcTbeTwcE+XMfSedbgP4k2HshzHYdCKy0DUamCBqyH0oLtmHrmf33znkf37ygTUUWkrTNITyVcVVEmIxb5yqNyEWRoWWBFS0ZXXrT2pk3Xr115UQguwRLUKIIpOysprZOaQyVBOXgX3QBhB+lkZ+bE5KljEyeOn504M3u2V+Ttbsd6a5x3C1XUnHBKqWA84CKJas1GY/Hw6Mrx5RetWjPeWDSCJIbo78/7pskOpnI6pkkJnaH0IASyi3TH7qe2731yx9FdBS0VnKG04siZr5gHA2ox0hSEN3lipjpqqn3p2Pjr1l/zi2999wCiQdRVkQ1FDVQOTJpezutxH/xriV9A0zkKSvGSOel/zJw2f1w9r5QDcZr4AqaC39U+/Fdfv+vbTz1eRCQcbSmp03IKoeSUG+MYkSGTrvJVt2gFNVJZaWngCNOuLsOVy5avWXnRrW/YHCCIEIT9cqf5F1OmCnnMwRV0BdNvbrYwAEnRVc4yygCURgnKQxq6hW/OwQSYheHgNcQSjIJoVH3gGwVTqDo+VbC5L/YdO/Ldxx/dd/RQAeuYT02hhFfEegLLmOPUCOpoH+XHkBdwdFjURbsIc3Prpht/4W3vWkGWROAckJ4wB7j5Kqc+69kROOL9QtUZAVifG/rKjBt/4cn0PIPXU9erchKEcyi3ndx993cf2PL09jbKaDR2sdHUVFqjUABBEAdhLJlUWcWsj1gQUo5CqTQPKG8lzarQWTtnhK675NJbbrz52suvGsEg4BqIeR8dBy/BJJiDz1VmuaEUHJKB9cs/HZyHl5Az1awQok7rCyR+P5lNx0lLICSgDnqymty9b8/D33tox96nwoFItiLD7XTW7piCRtwwX2oTNpvGe2ut6btc0z5bjsH7gAZ1x4vT042CvO3GH3rn5h+9OFleRxiAMQ/qKZkH4PYLzSjIPNbWzf/CX2ltcAFa7cLcgSPIvbKE9VA9NX3k7x5/aPvBPWeK6TwojDCUS3CmrCtU5ZwDY4xwqzXxCJjg1quiJM6HLJBeBv1mCmWMsrWotnR4bMnA6C3X/9CKgcUro8UDCANAOh97QimU1ZSDgiqlvHWcc0Zhvat0FUaJBVJbhCyqYApbgtVm4HZ1D2zduvWpp5+aa89QDiJhqT07O8kSTkJqmXfCQxDPYcDyrgKVQghGBXHeGKcrBeMDKmo8crP56sFF//aH337zFRuHWDyERIBzxwhAznGkyYJXeZ9Ht7DLWahqIq+QNh7o24IQLBAwFtJxhFiYzFWaEQ1xBp2tB3c89syTWw9s6+nUEM/DwAtWWm0oWCAJo0opa20/xiLeMcZCHqisAmBAtDXaekJozJOYh6ZTXnPphjdcdd3GFWvHgmbDioTwhIq+VzksYM08v71/mEPR6bVFIwF4x6eGkOms/cgzu+58/MEpXxZZarxhjFBOjK1Knce1qDKlcspRY5wxToN6wgLB6t4xakCd55YGjIc8CCgPScAr+4brbnrLa28ZIXETYhBJAMo9hecvTEt+31Mk5/2RXzlt+pBQeBBiCLXz8y6hHmVWxEkEgo7KnBQWNIU60j1xOj3zyJNbtz6xfbY3FzRrkLRbFd0qawy3LHzfi8Uab6zqW4glSVRUZaENlULGCWG8zCqb5oONoe7EjEjNlcvWvPm619+0YdN4czQCbyKxleaeRQGHB6yD1RBktjtXG2iVcJN6ruOK7+3e8a2Hv3M8nT2BXh5Csr6Nu3fewBoQR+GNMZySQHJKqdUKgBCBtYI5ziyYsrzywiLwPCDszbdsvum6G5ZFiyT8AGoBYIqiEdX6WN9+tssT7y5M9vsXkecV1cYaEOcpNSAG1IEyEAb4yklK4WGdKYkxwnsqNDDlO47QturtObD3oSceO3D0kJW0tWjw5NRpDaO9ddSBEFBPKQXDdHcmqMdhFGvv8rKA8ywM61G96GQNGVeWQ0gAAAYtSURBVEnj87NtPdu7eNnKt7/pLW/dtHkpFsmFqAFaOaMYI1wKAz9l2h1UO47su/P+rzx98jCrRRm3bDCqqAXgnFFKGa0ZZVEQCMa9Nl4ZGOuUgbGCMiEC5wWMFwotEa1ZNL5x7RXXrL9qzdjKGhIPG0ES2CrLhpMBBsxOTg+OjGEhOXmBM3Q/hJ6fYzw5Lw9/6dzay53THJzqa6NANdg5bUIPWzivDA8lOCqrNfFECgtSAqVXmlgNN13OHDpx5PDzx7bvebKn816VVU4RRiyBUiozWTxSr5zW1njvGaGEEG+dtTaUss+4FJzCeTjHGBvCwO3v+Y/rBi9tQHDA+DwinIJYOAXz2LEdX37w3ieO7UulmyOqFBgZG8pnp4g1lFLChPdeW8upCIUscx1zKYlg2hNtJREBDxhjl1+5fsnw6KXLVq8eXbKYNWMw6Qm1hHkkokYB66ykrOwVcD6qNeeXEQqzcEKzcK7f52T3WZz03MLzymlzwbhRIGb+xJtwgGnwC0wK+9G7JchKG0bMAQoooQFq4QuUFihQdJGVrsqKYvLsxKFnjzx76ti+E4c11d4TSsEoBZxzzjht4Z33nlPPSWVNpUsi+QBrrWHL3/XGH7tl/fURKEVVQ6jhTpVnth/dd/+27247vKcMIFqJZUQZ7cp8iHGUlXfgXBLCjHbEU0F5PaytXrF6/cXrli8ZX9QabkWNAIGHA3wIUYMIQCWc9IggJWEAUVXlvZcyJP12DE9soVgU9MeN/T5t6Pdpcx6S/crEaQvLmAdcP5F3LjHqgRfK4+dp7Ocjk4U7roTycBc0mHgPGGAOqQVyVx4/dfyZ/fsOHjl0dnY6M2WpVQmNUDiOwhkiOeGsyguWmabnn/jgR65bsj6E5eAF8I1Dj/3nz38mrYsOt1ZV1JIhHjUq0FS7Sjdr9XoUx0E8vnjpq9atX3fJZaPREAcloHwefcnORVAxAgLHALaQofy+fMsFaUlc6JNx/mFdkMJ4Gdc/Qhu83HME9+Kh+IvcNgSzquclY+AWLnNFporSGU3sxMzUozu37Tmwr12lhdUVjKPEetMarquZuXHZ+OPfuKMJ7rzbeWT/Jz7752dj3w6orwWCStmr5Fw1TuKljeGrN16zdPGypUuWDNabdZbUEVJ4pYumaDKgX9mDhfWZAOLlP9NX6vq/oc3LOKwDKjiz4BnSx6AW0BXU2XyWxSJEbUJPbfneo1t3PD4zN1sSO1XNjAwN6enOzVdtet+7fq6G6Oc+9F5aTybyjqjXldEqq9YtXfm2173xhste1QxiJ0SIREA6aAYfQUqw/rAg88gyf6Ec7F+hNv7F3nGAhjWwxjlCCCWs769cQQeIK6gUpYYPEDv4nc/v/saWbx2cPjHdm50+Pblh3RW/9PP/ftujj+3Ytr3X7Uoma2G84fIrN998y7pFF0uAAwFkBwVHJMEsDIEL+pax1gomqZ+3GfKenPOqFYLh/2szP605d4567OeNqeHhUlswJj1IW3eVt0056IEpzB7snPybe76w99CBpFF/461vuufLfxs5OhQkP3Ld62/c8Op1i9e4qrTGtJKWA81dSSjnCObrIObdhLxVOgjChUB34WDKk3/egfMva057gbWR91rr/oaUMHAhCl1JEVg4DeQ685Qo6ggJnu4e3n/i6Ofu/tJMloYyGB8Yef9t714/srKusDhu9onj7e6sCUQc1vsrvDaV1YZ6BFwIEZ6PYi48rvcvvvT/v6PNy72sdqzv7IIXRn1A3usGUcgCDtBKl1JIC5eanPDgtGvvOnrwE5/6oyuvvPL2X/itGkgLSAAYr9odH0pWiwuQjuo2WSANZYxxzs/bpXl/3g/nAtQ/CPADGmT+tWlzPu4+Z/7nFkyBjAFjfQsuIgUo9VoTQdIi1bEoCX2uOznYGAHUIJLYu9gQYgHAUZ9zryil4HVQ6pw3fr4Wsj9Y6IIL4fkY7QWbgX9d2rz0/13gV/sLXud0OjeYzm0ZtAV1jkMxUgEe82YjEp47ENfXBopCAwSIwag793HkH5506T9XmAaOf3nX+ewDeekl69yD9RQO1CAAof3OlnnHRNvHXp/bgbP5H+NCz/HCoPDE/8NL4D/H9b8B4sqFndNXTn0AAAAASUVORK5CYII=";
+?>
+
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Dashboard Admin | BRMP</title>
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.6.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+
+    <!-- HTML2CANVAS & JSPDF (untuk download dokumen Tender Kontrak F 7.1 oleh admin) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; font-family: 'Poppins', sans-serif; }
+        body { background: #f1f5f9; min-height: 100vh; overflow-x: hidden; }
+        .sidebar { width: 260px; background: #0f766e; color: white; padding: 25px 20px; flex-shrink: 0; min-height: 100vh; }
+        .sidebar .brand { font-size: 22px; font-weight: 700; display: flex; align-items: center; gap: 10px; margin-bottom: 35px; }
+        .sidebar .nav-link { color: rgba(255, 255, 255, 0.8) !important; font-weight: 500; padding: 12px 18px; border-radius: 12px; margin-bottom: 8px; transition: 0.3s; display: flex; align-items: center; gap: 12px; }
+        .sidebar .nav-link:hover, .sidebar .nav-link.active { background: rgba(255, 255, 255, 0.15); color: white !important; font-weight: 600; }
+        .main-content { flex-grow: 1; padding: 30px; overflow-y: auto; width: 100%; }
+        .card-custom { background: white; border: none; border-radius: 18px; padding: 25px; box-shadow: 0 4px 20px rgba(0,0,0,.05); }
+        .btn-profile-detail { background-color: #f0fdfa; color: #0f766e; border: 1px solid #ccfbf1; font-weight: 500; font-size: 11px; padding: 4px 10px; border-radius: 20px; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 6px; transition: all 0.2s ease-in-out; line-height: 1.2; }
+        .btn-profile-detail:hover { background-color: #0f766e; color: #ffffff; border-color: #0f766e; box-shadow: 0 2px 6px rgba(15, 118, 110, 0.2); }
+        .btn-sample-detail { background-color: #f8fafc; color: #475569; border: 1px solid #e2e8f0; font-weight: 500; font-size: 11px; padding: 4px 10px; border-radius: 20px; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 6px; transition: all 0.2s ease-in-out; line-height: 1.2; }
+        .btn-sample-detail:hover { background-color: #475569; color: #ffffff; border-color: #475569; box-shadow: 0 2px 6px rgba(71, 85, 105, 0.2); }
+        .badge-sampel { background-color: #ccfbf1 !important; color: #0f766e !important; font-weight: 700 !important; padding: 6px 14px !important; font-size: 12px !important; border: 1px solid #99f6e4 !important; }
+        .col-jenis-contoh { min-width: 220px; max-width: 260px; }
+        .desc-box { max-width: 100%; word-break: break-word; overflow-wrap: anywhere; white-space: normal; }
+        .desc-clamp { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+        .desc-clamp.desc-expanded { -webkit-line-clamp: unset; display: block; }
+        .desc-toggle { cursor: pointer; font-weight: 600; font-size: 10px; }
+        .desc-toggle:hover { text-decoration: underline; }
+        .badge-parameter{ display:block; width:100%; background:#0f766e; color:#fff; padding:12px 16px; border-radius:12px; font-size:14px; font-weight:600; line-height:1.6; white-space:normal; word-break:break-word; overflow-wrap:anywhere; text-align:left; }
+        .parameter-grid-dashboard { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; width:100%; }
+        .parameter-grid-dashboard .badge-parameter { display:block; width:100%; padding:8px 10px; border-radius:8px; font-size:12px; line-height:1.4; text-align:left; }
+        .param-grid { width:100%; border-collapse:collapse; table-layout:fixed; font-family:"Times New Roman", Times, serif; font-size:10.5pt; margin:4px 0 12px 0; }
+        .param-grid td { width:33.333%; padding:3px 8px 3px 0; vertical-align:top; word-wrap:break-word; }
+        .page-link { color: #0f766e; border-radius: 8px; margin: 0 3px; }
+        .page-item.active .page-link { background-color: #0f766e; border-color: #0f766e; }
+        .btn-admin-profile { display: inline-flex !important; align-items: center; gap: 8px; opacity: 1 !important; visibility: visible !important; background-color: #ffffff !important; color: #1e293b !important; border-radius: 50px !important; padding: 6px 16px !important; }
+        .profile-avatar-wrapper { position: relative; display: inline-block; cursor: pointer; width: 110px; height: 110px; margin: 0 auto; }
+        .profile-avatar-img { width: 110px; height: 110px; object-fit: cover; border-radius: 50%; border: 3px solid #0f766e; transition: transform 0.2s ease, filter 0.2s ease; }
+        .profile-avatar-wrapper:hover .profile-avatar-img { filter: brightness(0.9); transform: scale(1.02); }
+        .camera-badge { position: absolute; bottom: 2px; right: 2px; background-color: #0f766e; color: #ffffff; width: 34px; height: 34px; border-radius: 50%; display: flex; align-items: center; justify-content: center; border: 2px solid #ffffff; box-shadow: 0 2px 8px rgba(0,0,0,0.15); font-size: 14px; transition: background-color 0.2s ease; }
+        .profile-avatar-wrapper:hover .camera-badge { background-color: #0d6861; }
+        .table > :not(caption) > * > * { padding: 14px 12px; }
+
+        /* =========================================================
+           FORMAT KHUSUS DOKUMEN F 7.1 - SAMA PERSIS DENGAN pengajuan.php
+           (DOKUMEN TENDER KONTRAK F 7.1 - SISI ADMIN)
+           ========================================================= */
+        .f71-document{
+            width:210mm;
+            min-height:297mm;
+            margin:0 auto;
+            padding:0 10mm 10mm;
+            background:#fff;
+            color:#000;
+            box-sizing:border-box;
+            font-family:"Times New Roman", Times, serif;
+            font-size:10.5pt;
+            line-height:1.25;
+        }
+
+        .f71-header{
+            height:25mm;
+            width:100%;
+            box-sizing:border-box;
+            background:#b7b7b7;
+            border:1px solid #333;
+            display:flex;
+            align-items:center;
+            position:relative;
+            padding:2.5mm 4mm;
+            margin-bottom:2.5mm;
+        }
+
+        .f71-logo-box{
+            width:20mm;
+            height:20mm;
+            background:#fff;
+            display:flex;
+            align-items:center;
+            justify-content:center;
+            flex:0 0 20mm;
+        }
+
+        .f71-logo-box img{
+            width:17mm;
+            height:17mm;
+            object-fit:contain;
+        }
+
+        .f71-header-title{
+            flex:1;
+            text-align:center;
+            font-weight:700;
+            font-size:12pt;
+            line-height:1.15;
+            padding-right:20mm;
+        }
+
+        .f71-title-row{
+            width:100%;
+            min-height:24mm;
+            display:grid;
+            grid-template-columns:58% 42%;
+            border:1px solid #333;
+            box-sizing:border-box;
+        }
+
+        .f71-main-title{
+            display:flex;
+            align-items:center;
+            padding:4mm 3mm;
+            font-size:10.5pt;
+            font-weight:700;
+        }
+
+        .f71-meta-table{
+            width:100%;
+            height:100%;
+            border-collapse:collapse;
+            border-left:1px solid #333;
+            font-size:9.5pt;
+        }
+
+        .f71-meta-table tr{
+            border-bottom:1px solid #333;
+        }
+
+        .f71-meta-table td{
+            border:0 !important;
+            padding:1.4mm 2mm;
+            vertical-align:middle;
+        }
+
+        .f71-meta-table td:nth-child(2){
+            border:0 !important;
+            width:7%;
+            text-align:center;
+            padding-left:0;
+            padding-right:0;
+        }
+
+        .f71-meta-table td:nth-child(3){
+            border-left:0;
+        }
+
+        .f71-meta-table tr:last-child{
+            border-bottom:0;
+        }
+
+        .f71-meta-table td:first-child{width:44%}
+        .f71-meta-table td:last-child{width:49%}
+
+        .f71-info-table{
+            width:100%;
+            border-collapse:collapse;
+            font-size:10.5pt;
+        }
+
+        .f71-info-table td{
+            border:0;
+            padding:0.7mm 0;
+            vertical-align:top;
+        }
+
+        .f71-info-table td:first-child{width:27%}
+        .f71-info-table td:nth-child(2){width:3%}
+        .f71-info-table td:last-child{width:70%}
+
+        .f71-top-info{
+            margin-top:7mm;
+            margin-bottom:4mm;
+        }
+
+        .f71-date{
+            margin:0 0 4mm 0;
+        }
+
+        .f71-party{
+            margin-bottom:5mm;
+        }
+
+        .f71-center-italic{
+            display:block;
+            text-align:center;
+            font-style:italic;
+            font-weight:700;
+        }
+
+        .f71-section-title{
+            margin:0 0 1.5mm 0;
+            font-weight:700;
+            font-size:10.5pt;
+        }
+
+        .f71-review-table{
+            width:100%;
+            border-collapse:collapse;
+            font-size:10.5pt;
+            margin-bottom:0;
+        }
+
+        .f71-review-table td{
+            border:0;
+            padding:0.6mm 0;
+            vertical-align:middle;
+        }
+
+        .f71-review-table td:first-child{width:43%}
+        .f71-review-table td:nth-child(2){width:27%}
+        .f71-review-table td:nth-child(3){width:30%}
+
+        .f71-check{
+            display:inline-flex;
+            width:4mm;
+            height:4mm;
+            margin-right:1.2mm;
+            border:1px solid #000;
+            box-sizing:border-box;
+            align-items:center;
+            justify-content:center;
+            vertical-align:-0.7mm;
+            font-size:9pt;
+            line-height:1;
+            font-weight:700;
+        }
+
+        .f71-check.checked{
+            font-weight:700;
+        }
+
+        .f71-note-check{
+            font-size:9pt;
+            font-style:italic;
+            margin:0 0 5mm 0;
+        }
+
+        .f71-paragraph{
+            margin:0 0 4mm 0;
+            font-size:10.5pt;
+        }
+
+        .f71-justify{
+            text-align:justify;
+        }
+
+        .f71-applicant{
+            margin-bottom:3mm;
+        }
+
+        .f71-parameter-title{
+            margin-bottom:1mm;
+        }
+
+        .f71-parameter-table{
+            width:100%;
+            border-collapse:collapse;
+            font-size:9.7pt;
+            margin:0 0 3mm 0;
+        }
+
+        .f71-parameter-table tr{
+            height:6.2mm;
+        }
+
+        .f71-parameter-table td{
+            border:0;
+            padding:1.1mm 0;
+            white-space:normal;
+            vertical-align:middle;
+            line-height:1.25;
+        }
+
+        .f71-catatan{
+            font-size:10.5pt;
+            margin-bottom:5mm;
+        }
+
+        .f71-dotted-line{
+            width:100%;
+            height:5mm;
+            border-bottom:1px dotted #333;
+        }
+
+        .f71-catatan-edit{
+            width:100%;
+            min-height:10mm;
+            padding:1mm 0;
+            outline:none;
+            white-space:pre-wrap;
+            border-bottom:1px dotted #333;
+            box-sizing:border-box;
+        }
+
+        .f71-agreement{
+            text-align:justify;
+            margin-bottom:6mm;
+        }
+
+        .f71-agreement .f71-center-italic{
+            margin-bottom:1.5mm;
+        }
+
+        .f71-signatures{
+            width:100%;
+            display:grid;
+            grid-template-columns:1fr 1fr;
+            column-gap:10mm;
+            font-size:10.5pt;
+            text-align:center;
+        }
+
+        .f71-signature-col{
+            min-width:0;
+        }
+
+        .f71-signature-space{
+            height:22mm;
+            display:flex;
+            align-items:center;
+            justify-content:center;
+        }
+
+        .f71-applicant-sign img{
+            max-width:45mm;
+            max-height:18mm;
+            object-fit:contain;
+        }
+
+        .f71-applicant-sign span{
+            font-size:9pt;
+            font-style:italic;
+            color:#777;
+        }
+
+        @media (max-width:768px){
+            .f71-document{
+                width:210mm;
+                min-height:297mm;
+                max-width:none;
+            }
+            #kontrakAdminDocWrapper{
+                width:210mm;
+                max-width:none;
+            }
+        }
+
+        @media (max-width: 991.98px) {
+            .wrapper-admin { flex-direction: column !important; }
+            .sidebar { width: 100% !important; min-height: auto !important; padding: 15px 20px !important; }
+            .sidebar .brand { margin-bottom: 0 !important; }
+            .sidebar .nav { flex-direction: row !important; flex-wrap: wrap !important; gap: 5px; margin-top: 15px; }
+            .sidebar .nav-link { padding: 8px 12px !important; font-size: 13px !important; margin-bottom: 0 !important; }
+            .main-content { padding: 15px 10px !important; }
+            .card-custom { padding: 15px !important; border-radius: 14px !important; }
+            .table th, .table td { white-space: nowrap; font-size: 13px; }
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="d-flex wrapper-admin">
+
+    <!-- SIDEBAR ADMIN -->
+    <div class="sidebar d-flex flex-column justify-content-between">
+        <div>
+            <div class="d-flex justify-content-between align-items-center">
+                <div class="brand text-white">
+                    <i class="fa-solid fa-flask-vial"></i> KRYPTON
+                </div>
+
+                <div class="dropdown d-lg-none">
+                    <button class="btn btn-sm bg-white shadow-sm border-0 btn-admin-profile" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+                        <?php 
+                        $foto_admin = $admin_data['foto'] ?? '';
+                        if (!empty($foto_admin) && file_exists("../assets/upload/" . $foto_admin)) : ?>
+                            <img src="../assets/upload/<?= $foto_admin; ?>" class="rounded-circle" width="28" height="28" style="object-fit:cover;">
+                        <?php else : ?>
+                            <img src="https://ui-avatars.com/api/?name=<?= urlencode($nama_admin_tampil); ?>&background=0f766e&color=ffffff&bold=true" class="rounded-circle" width="28" height="28">
+                        <?php endif; ?>
+                        <span class="fw-semibold text-dark small me-1"><?= htmlspecialchars($nama_admin_tampil); ?></span>
+                        <i class="fa-solid fa-caret-down text-secondary small"></i>
+                    </button>
+                    <ul class="dropdown-menu dropdown-menu-end border-0 shadow rounded-3 mt-2">
+                        <li>
+                            <a class="dropdown-item d-flex align-items-center gap-2" href="#" data-bs-toggle="modal" data-bs-target="#modalGantiFotoAdmin">
+                                <i class="fa-solid fa-camera text-teal"></i> Ganti Foto Profil
+                            </a>
+                        </li>
+                        <li><hr class="dropdown-divider"></li>
+                        <li>
+                            <a class="dropdown-item text-danger d-flex align-items-center gap-2" href="../auth/logout.php">
+                                <i class="fa-solid fa-right-from-bracket"></i> Logout
+                            </a>
+                        </li>
+                    </ul>
+                </div>
+            </div>
+
+            <nav class="nav">
+                <a href="dashboard.php" class="nav-link active">
+                    <i class="fa-solid fa-gauge"></i> Dashboard
+                </a>
+                <a href="kelola_pengajuan.php" class="nav-link">
+                    <i class="fa-solid fa-file-signature"></i> Kelola Pengajuan
+                </a>
+                <a href="data_pelanggan.php" class="nav-link">
+                    <i class="fa-solid fa-users"></i> Data Pelanggan
+                </a>
+                <a href="laporan_uji.php" class="nav-link">
+                    <i class="fa-solid fa-chart-line"></i> Laporan Uji
+                </a>
+                <a href="histori_pengaduan.php" class="nav-link">
+                    <i class="fa-solid fa-clock-rotate-left"></i> Histori Pengaduan
+                </a>
+            </nav>
+        </div>
+
+        <div></div>
+    </div>
+
+    <!-- MAIN CONTENT -->
+    <div class="main-content">
+
+        <!-- HEADER TOPBAR -->
+        <div class="d-flex justify-content-between align-items-center mb-4">
+            <div>
+                <h3 class="fw-bold text-dark mb-1">Dashboard Admin</h3>
+                <p class="text-secondary mb-0">Selamat datang kembali, <strong><?= htmlspecialchars($nama_admin_tampil); ?></strong> 👋</p>
+            </div>
+
+            <div class="d-flex align-items-center">
+                <!-- TOMBOL LONCENG NOTIFIKASI PENGADUAN -->
+                <?php
+                $q_notif_komplain = mysqli_query($conn, "SELECT COUNT(*) as total FROM pengaduan WHERE status_baca != 'Selesai' OR status_baca IS NULL");
+                $jml_komplain = mysqli_fetch_assoc($q_notif_komplain)['total'];
+                ?>
+                <button type="button" class="btn btn-white bg-white shadow-sm border-0 rounded-circle position-relative me-3 text-secondary d-flex align-items-center justify-content-center" style="width: 42px; height: 42px;" data-bs-toggle="modal" data-bs-target="#modalPopupKomplain" title="Daftar Pengaduan">
+                    <i class="fa-solid fa-bell fs-5 text-secondary"></i>
+                    <?php if ($jml_komplain > 0) : ?>
+                        <span class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger" style="font-size: 10px;">
+                            <?= $jml_komplain; ?>
+                        </span>
+                    <?php endif; ?>
+                </button>
+
+                <!-- DROPDOWN PROFIL ADMIN -->
+                <div class="dropdown d-none d-lg-block">
+                    <button class="btn btn-white bg-white shadow-sm border-0 btn-admin-profile py-2 px-3" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+                        <?php 
+                        $foto_admin = $admin_data['foto'] ?? '';
+                        if (!empty($foto_admin) && file_exists("../assets/upload/" . $foto_admin)) : ?>
+                            <img src="../assets/upload/<?= $foto_admin; ?>" class="rounded-circle border" width="32" height="32" style="object-fit:cover;">
+                        <?php else : ?>
+                            <img src="https://ui-avatars.com/api/?name=<?= urlencode($nama_admin_tampil); ?>&background=0f766e&color=ffffff&bold=true" class="rounded-circle" width="32" height="32">
+                        <?php endif; ?>
+                        <span class="fw-semibold text-dark small me-1"><?= htmlspecialchars($nama_admin_tampil); ?></span>
+                        <i class="fa-solid fa-caret-down text-secondary small"></i>
+                    </button>
+                    <ul class="dropdown-menu dropdown-menu-end border-0 shadow rounded-3 mt-2">
+                        <li>
+                            <a class="dropdown-item d-flex align-items-center gap-2 py-2" href="#" data-bs-toggle="modal" data-bs-target="#modalGantiFotoAdmin">
+                                <i class="fa-solid fa-camera text-teal"></i> Ganti Foto Profil
+                            </a>
+                        </li>
+                        <li><hr class="dropdown-divider my-1"></li>
+                        <li>
+                            <a class="dropdown-item text-danger d-flex align-items-center gap-2 py-2" href="../auth/logout.php">
+                                <i class="fa-solid fa-right-from-bracket"></i> Logout
+                            </a>
+                        </li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+
+        <?php if (isset($_GET['status']) && $_GET['status'] == 'verifikasi_sukses') : ?>
+            <div class="alert alert-success alert-dismissible fade show rounded-3" role="alert">
+                <i class="fa-solid fa-circle-check me-2"></i> Status verifikasi pembayaran berhasil diperbarui!
+                <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+            </div>
+        <?php endif; ?>
+
+        <!-- CARDS STATISTIK -->
+        <div class="row g-3 mb-4">
+            <div class="col-6 col-lg-3">
+                <div class="card-custom bg-primary text-white p-3 h-100">
+                    <div class="d-flex justify-content-between align-items-center">
+                        <div>
+                            <small class="text-white-50 fw-semibold">Total Permohonan</small>
+                            <h2 class="fw-bold mb-0"><?= $total_permohonan; ?></h2>
+                        </div>
+                        <i class="fa-solid fa-folder-open fs-1 opacity-50 d-none d-sm-block"></i>
+                    </div>
+                </div>
+            </div>
+
+            <div class="col-6 col-lg-3">
+                <div class="card-custom bg-warning text-dark p-3 h-100">
+                    <div class="d-flex justify-content-between align-items-center">
+                        <div>
+                            <small class="text-dark-50 fw-semibold">Pengajuan Ditinjau</small>
+                            <h2 class="fw-bold mb-0"><?= $total_ditinjau; ?></h2>
+                        </div>
+                        <i class="fa-solid fa-file-pen fs-1 opacity-50 d-none d-sm-block"></i>
+                    </div>
+                </div>
+            </div>
+
+            <div class="col-6 col-lg-3">
+                <div class="card-custom bg-success text-white p-3 h-100">
+                    <div class="d-flex justify-content-between align-items-center">
+                        <div>
+                            <small class="text-white-50 fw-semibold">Diterima & Ber-No.Penerima</small>
+                            <h2 class="fw-bold mb-0"><?= $total_diterima; ?></h2>
+                        </div>
+                        <i class="fa-solid fa-circle-check fs-1 opacity-50 d-none d-sm-block"></i>
+                    </div>
+                </div>
+            </div>
+
+            <div class="col-6 col-lg-3">
+                <div class="card-custom bg-danger text-white p-3 h-100">
+                    <div class="d-flex justify-content-between align-items-center">
+                        <div>
+                            <small class="text-white-50 fw-semibold">Ditolak (Batal)</small>
+                            <h2 class="fw-bold mb-0"><?= $total_ditolak; ?></h2>
+                        </div>
+                        <i class="fa-solid fa-circle-xmark fs-1 opacity-50 d-none d-sm-block"></i>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- TABEL DAFTAR PENGAJUAN -->
+        <div class="card-custom">
+            <div class="d-flex justify-content-between align-items-center mb-4">
+                <h5 class="fw-bold mb-0"><i class="fa-solid fa-list me-2 text-teal"></i>Daftar Pengajuan Sampel Masuk</h5>
+            </div>
+
+            <div class="table-responsive">
+                <table class="table table-hover align-middle">
+                    <thead class="table-light">
+                        <tr class="text-center text-uppercase small text-secondary">
+                            <th style="width: 40px;">NO</th>
+                            <th class="text-start">PEMOHON</th>
+                            <th class="text-start col-jenis-contoh">JENIS CONTOH</th>
+                            <th>JUMLAH</th>
+                            <th>SURAT PERMOHONAN</th>
+                            <th>TENDER KONTRAK</th>
+                            <th>NO. PENERIMA</th>
+                            <th>NO. URUT SAMPEL</th>
+                            <th>STATUS</th>
+                            <th>AKSI</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php 
+                        if (mysqli_num_rows($q_pengajuan) > 0) :
+                            $no = $offset + 1;
+
+                            $q_all_rows = mysqli_query($conn, "SELECT id, jumlah, status, no_lp FROM pengajuan ORDER BY id ASC");
+                            $sample_map = [];
+                            $accumulated_sample = 0;
+
+                            while ($item = mysqli_fetch_assoc($q_all_rows)) {
+                                $qty = isset($item['jumlah']) && (int)$item['jumlah'] > 0 ? (int)$item['jumlah'] : 1;
+                                $has_lp = !empty($item['no_lp']) && $item['no_lp'] != '-';
+
+                                if ($has_lp) {
+                                    $s_start = $accumulated_sample + 1;
+                                    $s_end   = $accumulated_sample + $qty;
+                                    $accumulated_sample = $s_end;
+
+                                    if ($qty > 1) {
+                                        $sample_map[$item['id']] = sprintf('%03d - %03d', $s_start, $s_end);
+                                    } else {
+                                        $sample_map[$item['id']] = sprintf('%03d', $s_start);
+                                    }
+                                } else {
+                                    // No. Urut Sampel hanya diberikan setelah admin menerima sampel
+                                    // dan No. LP sudah diterbitkan. Pengajuan yang belum memiliki No. LP
+                                    // tetap kosong agar tidak terjadi tabrakan nomor ketika sampel datang
+                                    // tidak sesuai urutan tanggal pengajuan.
+                                    $sample_map[$item['id']] = '-';
+                                }
+                            }
+
+                            while ($row = mysqli_fetch_assoc($q_pengajuan)) :
+                                $data_modals_admin[] = $row;
+
+                                $status = $row['status'] ?? 'Pengajuan Ditinjau';
+                                $badge_color = 'bg-warning text-dark';
+                                if ($status == 'Selesai') {
+                                    $badge_color = 'bg-success';
+                                } elseif ($status == 'Sampel Diterima' || $status == 'Contoh Diterima') {
+                                    $badge_color = 'bg-info text-dark';
+                                } elseif ($status == 'Preparasi' || $status == 'Analisis' || $status == 'Validasi') {
+                                    $badge_color = 'bg-primary';
+                                } elseif (strpos($status, 'Ditolak') !== false) {
+                                    $badge_color = 'bg-danger';
+                                }
+
+                                $status_pay = $row['status_pembayaran'] ?? 'Belum Bayar';
+                                $pay_badge = 'bg-secondary';
+                                if ($status_pay == 'Lunas') { $pay_badge = 'bg-success'; }
+                                elseif ($status_pay == 'Menunggu Verifikasi') { $pay_badge = 'bg-warning text-dark'; }
+                                elseif ($status_pay == 'Ditolak') { $pay_badge = 'bg-danger'; }
+
+                                $nama_pemohon = !empty($row['nama_pemohon']) ? $row['nama_pemohon'] : $row['akun_nama'];
+                                $jenis_contoh_label = !empty($row['jenis_contoh']) ? $row['jenis_contoh'] : ($row['nama_contoh'] ?? '-');
+                                $jumlah_sampel = isset($row['jumlah']) ? (int)$row['jumlah'] : 1;
+
+                                $file_permohonan = $row['surat_permohonan'] ?? '';
+                                $file_url = !empty($file_permohonan) ? "../assets/upload_surat/" . rawurlencode(basename($file_permohonan)) : '';
+                                $no_sampel_tampil = $sample_map[$row['id']] ?? '-';
+                        ?>
+                            <tr>
+                                <td class="fw-bold text-secondary text-center"><?= $no++; ?></td>
+                                
+                                <td class="text-start">
+                                    <div class="fw-bold text-dark fs-6 mb-1"><?= htmlspecialchars($nama_pemohon); ?></div>
+                                    <button class="btn btn-profile-detail" data-bs-toggle="modal" data-bs-target="#modalPelanggan<?= $row['id']; ?>">
+                                        <i class="fa-solid fa-id-card"></i> <span>Detail Profil</span>
+                                    </button>
+                                </td>
+
+                                <td class="text-start col-jenis-contoh">
+                                    <strong class="text-dark d-block fs-6 mb-1"><?= htmlspecialchars($jenis_contoh_label); ?></strong>
+                                    <button class="btn btn-sample-detail mb-1" data-bs-toggle="modal" data-bs-target="#modalContoh<?= $row['id']; ?>">
+                                        <i class="fa-solid fa-flask"></i> <span>Detail Uji</span>
+                                    </button>
+
+                                    <?php if (!empty($row['deskripsi'])) : ?>
+                                        <div class="mt-1 p-2 bg-light rounded-3 border small text-muted desc-box">
+                                            <i class="fa-solid fa-comment-dots me-1 text-teal"></i>
+                                            <strong>Deskripsi:</strong>
+                                            <span class="desc-clamp" id="descText<?= $row['id']; ?>">"<?= nl2br(htmlspecialchars($row['deskripsi'])); ?>"</span>
+                                            <span class="desc-toggle text-teal d-inline-block mt-1" onclick="toggleDesc(<?= $row['id']; ?>, this)">Lihat selengkapnya</span>
+                                        </div>
+                                    <?php endif; ?>
+                                </td>
+
+                                <td class="text-center">
+                                    <span class="badge badge-sampel rounded-pill shadow-sm">
+                                        <i class="fa-solid fa-vials me-1"></i><?= $jumlah_sampel; ?> Sampel
+                                    </span>
+                                </td>
+
+                                <td class="text-center">
+                                    <?php if (!empty($file_permohonan) && file_exists("../assets/upload_surat/" . basename($file_permohonan))) : ?>
+                                        <a href="<?= $file_url; ?>" target="_blank" class="btn btn-sm btn-outline-primary rounded-pill px-3 shadow-sm">
+                                            <i class="fa-solid fa-file-pdf me-1"></i> Lihat Surat
+                                        </a>
+                                    <?php else : ?>
+                                        <span class="badge bg-light text-secondary border"><i class="fa-solid fa-file-circle-xmark me-1"></i> Tidak Ada</span>
+                                    <?php endif; ?>
+                                </td>
+
+                                <td class="text-center">
+                                    <?php if (!empty($row['tanda_tangan_kontrak'])) : ?>
+                                        <button type="button" class="btn btn-sm btn-outline-success rounded-pill px-3 shadow-sm" data-bs-toggle="modal" data-bs-target="#modalKontrak<?= $row['id']; ?>">
+                                            <i class="fa-solid fa-file-signature me-1"></i> Lihat Kontrak
+                                        </button>
+                                    <?php else : ?>
+                                        <span class="badge bg-light text-secondary border"><i class="fa-solid fa-file-circle-xmark me-1"></i> Belum TTD</span>
+                                    <?php endif; ?>
+                                </td>
+
+                                <td class="text-center">
+                                    <?php if (!empty($row['no_lp'])) : ?>
+                                        <span class="badge bg-secondary px-3 py-2 fs-6 shadow-sm"><?= htmlspecialchars($row['no_lp']); ?></span>
+                                    <?php else : ?>
+                                        <span class="text-muted fst-italic small">-</span>
+                                    <?php endif; ?>
+                                </td>
+
+                                <td class="text-center">
+                                    <?php if ($no_sampel_tampil != '-') : ?>
+                                        <span class="badge bg-teal text-white px-3 py-2 fs-6 shadow-sm" style="background:#0f766e;">
+                                            <?= $no_sampel_tampil; ?>
+                                        </span>
+                                    <?php else : ?>
+                                        <span class="text-muted fst-italic small">-</span>
+                                    <?php endif; ?>
+                                </td>
+
+                                <td class="text-center">
+                                    <span class="badge <?= $badge_color; ?> px-3 py-1 rounded-pill mb-1 d-inline-block"><?= htmlspecialchars($status); ?></span><br>
+                                    
+                                    <div class="mt-1">
+                                        <span class="badge <?= $pay_badge; ?> rounded-pill px-2 py-1" style="font-size: 10px;"><?= $status_pay; ?></span>
+                                        <small class="fw-bold text-teal d-block" style="font-size: 11px;">Rp <?= number_format($row['total_biaya'] ?? 0, 0, ',', '.'); ?></small>
+
+                                        <?php if ($status_pay == 'Menunggu Verifikasi') : ?>
+                                            <button type="button" class="btn btn-xs btn-warning rounded-pill px-2 py-0 mt-1 shadow-sm fw-bold" data-bs-toggle="modal" data-bs-target="#modalVerifyPay<?= $row['id']; ?>" style="font-size: 10px;">
+                                                <i class="fa-solid fa-check-double me-1"></i> Verifikasi
+                                            </button>
+                                        <?php endif; ?>
+                                    </div>
+                                </td>
+                                
+                                <td class="text-center">
+                                    <?php if ($status == 'Pengajuan Ditinjau' || $status == 'Pending' || empty($status)) : ?>
+                                        <div class="d-flex justify-content-center gap-1">
+                                            <button class="btn btn-sm btn-success rounded-pill px-3 py-1 shadow-sm" data-bs-toggle="modal" data-bs-target="#modalTerima<?= $row['id']; ?>">
+                                                <i class="fa-solid fa-check me-1"></i> Terima
+                                            </button>
+                                            <button class="btn btn-sm btn-outline-danger rounded-pill px-3 py-1 shadow-sm" data-bs-toggle="modal" data-bs-target="#modalTolak<?= $row['id']; ?>">
+                                                <i class="fa-solid fa-xmark me-1"></i> Tolak
+                                            </button>
+                                        </div>
+                                    <?php elseif (strpos($status, 'Ditolak') !== false) : ?>
+                                        <span class="text-danger fw-semibold small"><i class="fa-solid fa-xmark me-1"></i> Ditolak</span>
+                                    <?php else : ?>
+                                        <span class="text-success fw-semibold small"><i class="fa-solid fa-check me-1"></i> LP Terbit</span>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                        <?php 
+                            endwhile;
+                        else :
+                        ?>
+                            <tr>
+                                <td colspan="10" class="text-center py-4 text-muted">Belum ada sampel masuk.</td>
+                            </tr>
+                        <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+
+            <!-- PAGINATION -->
+            <?php if ($total_pages > 1) : ?>
+                <div class="d-flex justify-content-between align-items-center mt-4">
+                    <small class="text-secondary">
+                        Menampilkan <strong><?= $offset + 1; ?></strong> - <strong><?= min($offset + $limit, $total_permohonan); ?></strong> dari <strong><?= $total_permohonan; ?></strong> data
+                    </small>
+
+                    <nav aria-label="Page navigation">
+                        <ul class="pagination pagination-sm mb-0">
+                            <li class="page-item <?= ($page <= 1) ? 'disabled' : ''; ?>">
+                                <a class="page-link" href="dashboard.php?page=<?= $page - 1; ?>"><i class="fa-solid fa-chevron-left"></i></a>
+                            </li>
+                            <?php for ($i = 1; $i <= $total_pages; $i++) : ?>
+                                <li class="page-item <?= ($page == $i) ? 'active' : ''; ?>">
+                                    <a class="page-link" href="dashboard.php?page=<?= $i; ?>"><?= $i; ?></a>
+                                </li>
+                            <?php endfor; ?>
+                            <li class="page-item <?= ($page >= $total_pages) ? 'disabled' : ''; ?>">
+                                <a class="page-link" href="dashboard.php?page=<?= $page + 1; ?>"><i class="fa-solid fa-chevron-right"></i></a>
+                            </li>
+                        </ul>
+                    </nav>
+                </div>
+            <?php endif; ?>
+
+        </div>
+
+    </div>
+
+</div>
+
+<!-- AREA SELURUH MODAL -->
+<?php 
+if (!empty($data_modals_admin)) :
+    foreach ($data_modals_admin as $m) : 
+        $nama_pemohon_m = !empty($m['nama_pemohon']) ? $m['nama_pemohon'] : $m['akun_nama'];
+        $instansi_m     = !empty($m['nama_instansi']) ? $m['nama_instansi'] : (!empty($m['akun_instansi']) ? $m['akun_instansi'] : '-');
+        $alamat_m       = !empty($m['alamat']) ? $m['alamat'] : (!empty($m['akun_alamat']) ? $m['akun_alamat'] : '-');
+        $pekerjaan_m    = !empty($m['pekerjaan']) ? $m['pekerjaan'] : (!empty($m['akun_pekerjaan']) ? $m['akun_pekerjaan'] : '-');
+        $email_m        = !empty($m['email_form']) ? $m['email_form'] : (!empty($m['akun_email']) ? $m['akun_email'] : '-');
+        $nomor_hp_m     = !empty($m['akun_no_hp']) ? $m['akun_no_hp'] : '-';
+        $jenis_c_m      = !empty($m['jenis_contoh']) ? $m['jenis_contoh'] : ($m['nama_contoh'] ?? '-');
+        $jumlah_s_m     = isset($m['jumlah']) ? (int)$m['jumlah'] : 1;
+        $deskripsi_m    = $m['deskripsi'] ?? '';
+
+        $kondisi_c_m = 'Baik / Normal';
+        if (!empty($m['Kondisi_contoh']) && $m['Kondisi_contoh'] != '-') {
+            $kondisi_c_m = $m['Kondisi_contoh'];
+        } elseif (!empty($m['kondisi_contoh']) && $m['kondisi_contoh'] != '-') {
+            $kondisi_c_m = $m['kondisi_contoh'];
+        }
+?>
+    <!-- 1. MODAL VERIFIKASI PEMBAYARAN -->
+    <div class="modal fade" id="modalVerifyPay<?= $m['id']; ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content rounded-4 border-0 shadow">
+                <div class="modal-header border-0 pb-0">
+                    <h5 class="modal-title fw-bold text-dark"><i class="fa-solid fa-receipt me-2 text-teal"></i>Verifikasi Bukti Transfer</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body text-start">
+                    <p class="small text-muted mb-2">Periksa kelayakan bukti transfer dari <strong><?= htmlspecialchars($nama_pemohon_m); ?></strong>:</p>
+                    <div class="text-center bg-light p-3 rounded-3 border mb-3">
+                        <?php 
+                        $file_bukti = $m['bukti_pembayaran'] ?? '';
+                        $path_file  = '';
+                        $ext_file   = strtolower(pathinfo($file_bukti, PATHINFO_EXTENSION));
+
+                        if (!empty($file_bukti)) {
+                            if (file_exists("../assets/upload_pembayaran/" . $file_bukti)) {
+                                $path_file = "../assets/upload_pembayaran/" . $file_bukti;
+                            } elseif (file_exists("../assets/upload/" . $file_bukti)) {
+                                $path_file = "../assets/upload/" . $file_bukti;
+                            }
+                        }
+                        ?>
+
+                        <?php if (!empty($path_file)) : ?>
+                            <?php if ($ext_file === 'pdf') : ?>
+                                <div class="py-3">
+                                    <i class="fa-solid fa-file-pdf text-danger fa-4x mb-2"></i>
+                                    <h6 class="fw-bold text-dark mb-1">Berkas Bukti Transfer (PDF)</h6>
+                                    <small class="text-muted d-block mb-3"><?= htmlspecialchars($file_bukti); ?></small>
+                                    <a href="<?= $path_file; ?>" target="_blank" class="btn btn-sm btn-danger rounded-pill px-4 shadow-sm">
+                                        <i class="fa-solid fa-arrow-up-right-from-square me-1"></i> Buka Dokumen PDF
+                                    </a>
+                                </div>
+                            <?php else : ?>
+                                <img src="<?= $path_file; ?>" class="img-fluid rounded shadow-sm mb-2" style="max-height: 280px; object-fit: contain;">
+                                <div>
+                                    <a href="<?= $path_file; ?>" target="_blank" class="btn btn-sm btn-link text-teal text-decoration-none">
+                                        <i class="fa-solid fa-magnifying-glass-plus me-1"></i> Buka Ukuran Penuh
+                                    </a>
+                                </div>
+                            <?php endif; ?>
+                        <?php else : ?>
+                            <div class="py-3 text-muted small">
+                                <i class="fa-solid fa-circle-exclamation text-warning fa-2x mb-2 d-block"></i>
+                                Berkas bukti transfer tidak ditemukan di folder penyimpanan.
+                            </div>
+                        <?php endif; ?>
+                    </div>
+                </div>
+                <div class="modal-footer border-0 pt-0 d-flex justify-content-between">
+                    <form action="verifikasi_pembayaran.php" method="POST">
+                        <input type="hidden" name="id_pengajuan" value="<?= $m['id']; ?>">
+                        <input type="hidden" name="aksi" value="tolak">
+                        <button type="submit" class="btn btn-outline-danger rounded-pill px-3">Tolak Bukti Bayar</button>
+                    </form>
+                    <form action="verifikasi_pembayaran.php" method="POST">
+                        <input type="hidden" name="id_pengajuan" value="<?= $m['id']; ?>">
+                        <input type="hidden" name="aksi" value="terima">
+                        <button type="submit" class="btn btn-success rounded-pill px-4">Setujui & Konfirmasi Lunas</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 2. MODAL DETAIL CONTOH & UJI -->
+    <div class="modal fade" id="modalContoh<?= $m['id']; ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-lg modal-dialog-centered">
+            <div class="modal-content rounded-4 border-0 shadow">
+                <div class="modal-header border-0 pb-0">
+                    <h5 class="modal-title fw-bold text-dark"><i class="fa-solid fa-flask-vial me-2 text-teal"></i>Rincian Contoh & Parameter Uji</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="bg-light p-3 rounded-3 border mb-3 text-start">
+                        <small class="text-muted d-block mb-1">Jenis Contoh Uji:</small>
+                        <h5 class="fw-bold text-dark mb-0"><?= htmlspecialchars($jenis_c_m); ?></h5>
+                    </div>
+
+                    <ul class="list-group list-group-flush mb-3 text-start">
+                        <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span class="text-muted"><i class="fa-solid fa-vial me-2"></i>Jenis Contoh</span>
+                            <strong class="text-dark"><?= htmlspecialchars($jenis_c_m); ?></strong>
+                        </li>
+                        <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span class="text-muted"><i class="fa-solid fa-droplet me-2"></i>Kondisi Contoh</span>
+                            <strong class="text-dark"><?= htmlspecialchars($kondisi_c_m); ?></strong>
+                        </li>
+                        <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span class="text-muted"><i class="fa-solid fa-vials me-2"></i>Jumlah Contoh</span>
+                            <strong class="text-dark"><?= $jumlah_s_m; ?> Sampel</strong>
+                        </li>
+                        <li class="list-group-item px-0">
+                            <div class="text-muted mb-2"><i class="fa-solid fa-flask-vial me-2"></i>Parameter Pengujian</div>
+                            <div class="parameter-grid-dashboard">
+                                <?php
+                                $modal_params_str = $m['jenis_pengujian'] ?? '-';
+                                $modal_params_arr = array_map('trim', explode(',', $modal_params_str));
+                                foreach ($modal_params_arr as $mp):
+                                    if (!empty($mp)):
+                                ?>
+                                    <span class="badge badge-parameter"><?= htmlspecialchars($mp); ?></span>
+                                <?php endif; endforeach; ?>
+                            </div>
+                        </li>
+                    </ul>
+
+                    <?php if (!empty($deskripsi_m)) : ?>
+                        <div class="p-3 bg-light rounded-3 border mb-3 text-start">
+                            <small class="text-muted d-block mb-1"><i class="fa-solid fa-comment-dots me-1 text-teal"></i>Deskripsi / Catatan Tambahan</small>
+                            <div class="text-dark" style="white-space: pre-wrap; word-break: break-word;"><?= htmlspecialchars($deskripsi_m); ?></div>
+                        </div>
+                    <?php endif; ?>
+
+                    <!-- WIDGET RIWAYAT STATUS DENGAN PENGUBAHAN TEKS OTOMATIS JIKA ITU BILLING -->
+                    <?php 
+                    $q_histori_dash = mysqli_query($conn, "SELECT * FROM histori_status WHERE id_pengajuan = '".$m['id']."' ORDER BY id ASC");
+                    ?>
+                    <div class="p-3 bg-light rounded-3 border mb-3 text-start">
+                        <h6 class="fw-bold text-dark mb-3"><i class="fa-solid fa-clock-rotate-left me-2 text-teal"></i>Riwayat Status Pengajuan</h6>
+                        <?php if (mysqli_num_rows($q_histori_dash) > 0) : ?>
+                            <ul class="list-unstyled mb-0 ms-2 border-start border-2 position-relative" style="border-color:#0f766e !important;">
+                                <?php while ($h_dash = mysqli_fetch_assoc($q_histori_dash)) : 
+                                    $tampil_status = $h_dash['status'];
+                                    if ($tampil_status == 'Sampel Diterima' && !empty($h_dash['catatan']) && (strpos(strtolower($h_dash['catatan']), 'billing') !== false || strpos(strtolower($h_dash['catatan']), 'tagihan') !== false)) {
+                                        $tampil_status = 'Penerbitan Billing';
+                                    }
+                                ?>
+                                    <li class="mb-3 ps-3 position-relative">
+                                        <span class="position-absolute rounded-circle" style="width: 10px; height: 10px; background-color: #0f766e; left: -6px; top: 5px;"></span>
+                                        <div class="fw-bold text-dark small mb-0"><?= htmlspecialchars($tampil_status); ?></div>
+                                        <small class="text-muted d-block" style="font-size: 11px;">
+                                            <i class="fa-regular fa-calendar-alt me-1"></i><?= date('d M Y, H:i', strtotime($h_dash['created_at'])); ?> WIB
+                                        </small>
+                                        <?php if (!empty($h_dash['catatan'])) : ?>
+                                            <small class="text-secondary fst-italic d-block mt-1 bg-white p-2 rounded border" style="font-size: 11px;">
+                                                <?= htmlspecialchars($h_dash['catatan']); ?>
+                                            </small>
+                                        <?php endif; ?>
+                                    </li>
+                                <?php endwhile; ?>
+                            </ul>
+                        <?php else : ?>
+                            <p class="small text-muted fst-italic mb-0">Belum ada riwayat perubahan status.</p>
+                        <?php endif; ?>
+                    </div>
+
+                    <div class="p-3 bg-light rounded-3 border text-start">
+                        <h6 class="fw-bold text-dark mb-2"><i class="fa-solid fa-file-invoice me-2 text-teal"></i>Unggah File Billing Bendahara</h6>
+                        <p class="small text-muted mb-2">Unggah dokumen PDF billing resmi yang diterbitkan oleh bendahara instansi:</p>
+                        <button class="btn btn-sm btn-teal rounded-pill px-3 text-white shadow-sm" style="background:#0f766e;" data-bs-toggle="modal" data-bs-target="#modalBillBaru<?= $m['id']; ?>">
+                            <i class="fa-solid fa-upload me-1"></i> Unggah Dokumen Billing
+                        </button>
+                    </div>
+                </div>
+                <div class="modal-footer border-0 pt-0">
+                    <button type="button" class="btn btn-secondary rounded-pill px-4" data-bs-dismiss="modal">Tutup</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 2b. MODAL TENDER KONTRAK (F 7.1) - HASIL TTD USER -->
+    <?php if (!empty($m['tanda_tangan_kontrak'])) :
+        $jenis_pengujian_m = $m['jenis_pengujian'] ?? '';
+        $no_sampel_m = $sample_map[$m['id']] ?? '-';
+    ?>
+    <div class="modal fade" id="modalKontrak<?= $m['id']; ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-xl modal-dialog-centered">
+            <div class="modal-content border-0 shadow-lg rounded-4">
+                <div class="modal-header text-white" style="background-color:#0f766e;">
+                    <h5 class="modal-title fw-semibold">
+                        <i class="fa-solid fa-file-signature me-2"></i>
+                        Dokumen Tender & Kontrak (F 7.1) - <?= htmlspecialchars($nama_pemohon_m); ?>
+                    </h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                </div>
+
+                <div class="modal-body p-4 bg-light">
+                    <div class="card border-0 bg-white shadow-sm mb-3 mx-auto" style="padding:0;" id="kontrakAdminDocWrapper">
+                        <div class="f71-document" id="kontrakAdminDoc<?= $m['id']; ?>">
+
+                            <!-- HEADER SESUAI DOKUMEN ASLI F 7.1 - SAMA PERSIS DENGAN pengajuan.php -->
+                            <div class="f71-header">
+                                <div class="f71-logo-box">
+                                    <img src="data:image/png;base64,<?= $LOGO_BRMP_BASE64; ?>" alt="Logo BRMP">
+                                </div>
+                                <div class="f71-header-title">
+                                    <div>DOKUMEN FORMAT</div>
+                                    <div>LABORATORIUM PELAYANAN KIMIA</div>
+                                    <div>BALAI PERAKITAN DAN PENGUJIAN</div>
+                                    <div>UNGGAS DAN ANEKA TERNAK</div>
+                                </div>
+                            </div>
+
+                            <!-- JUDUL + IDENTITAS DOKUMEN -->
+                            <div class="f71-title-row">
+                                <div class="f71-main-title">
+                                    Kaji Ulang (Review) Permintaan Tender dan Kontrak
+                                </div>
+                                <table class="f71-meta-table">
+                                    <tr>
+                                        <td>Nomor Bagian</td>
+                                        <td>:</td>
+                                        <td>F 7.1</td>
+                                    </tr>
+                                    <tr>
+                                        <td>Terbitan / Revisi</td>
+                                        <td>:</td>
+                                        <td>1/1</td>
+                                    </tr>
+                                    <tr>
+                                        <td>Tanggal berlaku</td>
+                                        <td>:</td>
+                                        <td>15 Desember 2025</td>
+                                    </tr>
+                                    <tr>
+                                        <td>Halaman</td>
+                                        <td>:</td>
+                                        <td>1 dari 1</td>
+                                    </tr>
+                                </table>
+                            </div>
+
+                            <!-- IDENTITAS SURAT -->
+                            <table class="f71-info-table f71-top-info">
+                                <tr>
+                                    <td>Nomor</td>
+                                    <td>:</td>
+                                    <td>&nbsp;</td>
+                                </tr>
+                                <tr>
+                                    <td>Lampiran</td>
+                                    <td>:</td>
+                                    <td>Surat Permohonan</td>
+                                </tr>
+                                <tr>
+                                    <td>Perihal</td>
+                                    <td>:</td>
+                                    <td>Kaji Ulang permintaan, tender dan kontrak</td>
+                                </tr>
+                            </table>
+
+                            <p class="f71-paragraph f71-date">
+                                Pada hari ini <?= isset($m['created_at']) ? format_tanggal_indo(strtotime($m['created_at'])) : format_tanggal_indo(time()); ?>
+                            </p>
+
+                            <!-- PIHAK I -->
+                            <table class="f71-info-table f71-party">
+                                <tr>
+                                    <td>Nama Instansi Penguji</td>
+                                    <td>:</td>
+                                    <td>Laboratorium Pelayanan Kimia BRMP Unggas</td>
+                                </tr>
+                                <tr>
+                                    <td>Alamat</td>
+                                    <td>:</td>
+                                    <td>JL. Veteran III Ciawi Tapos</td>
+                                </tr>
+                                <tr>
+                                    <span class="f71-center-italic">Dalam hal ini disebut juga sebagai Pihak II</span>
+                                </tr>
+                            </table>
+
+                            <!-- DAFTAR KAJI ULANG -->
+                            <p class="f71-section-title">Daftar Jenis Kaji Ulang Permintaan, tender dan kontrak :</p>
+
+                            <table class="f71-review-table">
+                                <tr>
+                                    <td>1. Kesanggupan Personil</td>
+                                    <td><span class="f71-check checked">✓</span> YA</td>
+                                    <td><span class="f71-check"></span> TIDAK</td>
+                                </tr>
+                                <tr>
+                                    <td>2. Kondisi Alat dan Instrumentasi</td>
+                                    <td><span class="f71-check checked">✓</span> BAIK</td>
+                                    <td><span class="f71-check"></span> RUSAK</td>
+                                </tr>
+                                <tr>
+                                    <td>3. Ketersediaan Bahan Kimia</td>
+                                    <td><span class="f71-check checked">✓</span> TERSEDIA</td>
+                                    <td><span class="f71-check"></span> TIDAK TERSEDIA</td>
+                                </tr>
+                                <tr>
+                                    <td>4. Kesanggupan 14 hari kerja</td>
+                                    <td><span class="f71-check checked">✓</span> YA</td>
+                                    <td><span class="f71-check"></span> TIDAK</td>
+                                </tr>
+                                <tr>
+                                    <td>5. Keabsahan Metode Uji</td>
+                                    <td><span class="f71-check checked">✓</span> VALID</td>
+                                    <td><span class="f71-check"></span> TIDAK VALID</td>
+                                </tr>
+                            </table>
+
+                            <p class="f71-paragraph f71-justify">
+                                Menyatakan telah melakukan kaji ulang bahwa : personil, alat/instrumentasi, bahan kimia dan metode uji Laboratorium
+                                BPSI Unggas dan Aneka Ternak telah memenuhi persyaratan seperti yang diinginkan dengan:
+                            </p>
+
+                            <!-- DATA PEMOHON -->
+                            <table class="f71-info-table f71-applicant">
+                                <tr>
+                                    <td>Nama Pemohon Uji</td>
+                                    <td>:</td>
+                                    <td><b><?= htmlspecialchars($nama_pemohon_m); ?></b></td>
+                                </tr>
+                                <tr>
+                                    <td>Alamat</td>
+                                    <td>:</td>
+                                    <td><?= htmlspecialchars($alamat_m); ?></td>
+                                </tr>
+                                <tr>
+                                    <td>Nomor Penerimaan</td>
+                                    <td>:</td>
+                                    <td><?= !empty($m['no_lp']) ? htmlspecialchars($m['no_lp']) : '&nbsp;'; ?></td>
+                                </tr>
+                                <tr>
+                                    <td>Nomor Sampel</td>
+                                    <td>:</td>
+                                    <td><span><?= htmlspecialchars($no_sampel_m); ?></span></td>
+                                </tr>
+                                <tr>
+                                    <td>Jenis Sampel</td>
+                                    <td>:</td>
+                                    <td><span><?= htmlspecialchars($jenis_c_m); ?></span></td>
+                                </tr>
+                            </table>
+
+                            <p class="f71-section-title f71-parameter-title">Parameter</p>
+
+                            <?php $kontrak_lainnya_m = kontrak_param_lainnya($jenis_pengujian_m, $KONTRAK_PARAM_GRID); ?>
+                            <table id="kontrakAdminParamGrid<?= $m['id']; ?>" class="f71-parameter-table">
+                                <tbody>
+                                    <?php foreach ($KONTRAK_PARAM_GRID as $row_grid) : ?>
+                                    <tr>
+                                        <?php foreach ($row_grid as $item) :
+                                            $checked = !empty($item['isOther'])
+                                                ? !empty($kontrak_lainnya_m)
+                                                : kontrak_param_checked($jenis_pengujian_m, $item['match']);
+                                        ?>
+                                            <td style="width:33.33%; <?= $checked ? 'font-weight:700;' : ''; ?>"><span class="f71-check <?= $checked ? 'checked' : ''; ?>"><?= $checked ? '✓' : ''; ?></span><?= htmlspecialchars($item['label']); ?></td>
+                                        <?php endforeach; ?>
+                                    </tr>
+                                    <?php endforeach; ?>
+                                </tbody>
+                            </table>
+
+                            <div class="f71-catatan">
+                                <div>Catatan :</div>
+                                <div class="f71-catatan-edit" <?= !empty($kontrak_lainnya_m) ? '' : 'data-placeholder="Ketik parameter lainnya di sini bila memilih Lainnya..."'; ?>><?= !empty($kontrak_lainnya_m) ? 'Parameter lainnya: ' . htmlspecialchars(implode(', ', $kontrak_lainnya_m)) : '&nbsp;'; ?></div>
+                            </div>
+
+                            <p class="f71-paragraph f71-agreement">
+                                <span class="f71-center-italic">Dalam hal ini disebut juga sebagai Pihak II</span>
+                                Dan selanjutnya Pihak I telah sepakat dengan Pihak II untuk melakukan pengujian sesuai dengan permintaan Pihak II.
+                            </p>
+
+                            <!-- TANDA TANGAN SESUAI POSISI FORM ASLI -->
+                            <div class="f71-signatures">
+                                <div class="f71-signature-col">
+                                    <div>Yang Melaksanakan Kaji Ulang</div>
+                                    <b>Manajer Teknis,</b>
+                                    <div class="f71-signature-space"></div>
+                                    <b>Devi Alfionita, S.Si</b>
+                                </div>
+
+                                <div class="f71-signature-col">
+                                    <b>Pemohon Uji</b>
+                                    <div><?= htmlspecialchars($instansi_m); ?></div>
+                                    <div class="f71-signature-space f71-applicant-sign">
+                                        <img src="<?= htmlspecialchars($m['tanda_tangan_kontrak']); ?>" alt="Tanda tangan">
+                                    </div>
+                                    <b>(<?= htmlspecialchars($nama_pemohon_m); ?>)</b>
+                                </div>
+                            </div>
+
+                        </div>
+                    </div>
+                </div>
+
+                <div class="modal-footer bg-white border-top">
+                    <button type="button" class="btn btn-secondary rounded-pill px-4" data-bs-dismiss="modal">Tutup</button>
+                    <button type="button" class="btn btn-danger fw-semibold rounded-pill px-4" onclick="downloadKontrakAdmin('<?= $m['id']; ?>', '<?= htmlspecialchars(preg_replace('/[^A-Za-z0-9]/', '_', $nama_pemohon_m)); ?>')">
+                        <i class="fa-solid fa-file-pdf me-1"></i> Download Kontrak (.pdf)
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
+
+    <!-- 3. MODAL DETAIL PELANGGAN -->
+    <div class="modal fade" id="modalPelanggan<?= $m['id']; ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content rounded-4 border-0 shadow">
+                <div class="modal-header border-0 pb-0">
+                    <h5 class="modal-title fw-bold text-teal"><i class="fa-solid fa-user-circle me-2"></i>Informasi Pemohon & Akun</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body text-start">
+                    <div class="bg-light p-3 rounded-3 border mb-3">
+                        <small class="text-muted d-block mb-1">Username Akun Pelanggan:</small>
+                        <span class="badge bg-dark fs-6">@<?= htmlspecialchars($m['akun_username'] ?? $m['akun_nama']); ?></span>
+                    </div>
+
+                    <ul class="list-group list-group-flush">
+                        <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span class="text-muted">Nama Lengkap Pemohon</span>
+                            <strong class="text-dark"><?= htmlspecialchars($nama_pemohon_m); ?></strong>
+                        </li>
+                        <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span class="text-muted">Instansi / Perusahaan</span>
+                            <strong class="text-dark"><?= htmlspecialchars($instansi_m); ?></strong>
+                        </li>
+                        <li class="list-group-item d-flex justify-content-between align-items-start px-0">
+                            <span class="text-muted me-2"><i class="fa-solid fa-location-dot me-2"></i>Alamat</span>
+                            <strong class="text-dark text-end" style="max-width: 60%; word-break: break-word;"><?= htmlspecialchars($alamat_m); ?></strong>
+                        </li>
+                        <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span class="text-muted">Pekerjaan / Jabatan</span>
+                            <strong class="text-dark"><?= htmlspecialchars($pekerjaan_m); ?></strong>
+                        </li>
+                        <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span class="text-muted">Email</span>
+                            <strong class="text-dark"><?= htmlspecialchars($email_m); ?></strong>
+                        </li>
+                        <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span class="text-muted">No. WhatsApp / HP</span>
+                            <strong class="text-dark"><?= htmlspecialchars($nomor_hp_m); ?></strong>
+                        </li>
+                        <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span class="text-muted">Bukti Identitas (KTP)</span>
+                            <div>
+                                <?php if (!empty($m['akun_foto_ktp']) && file_exists("../assets/upload_ktp/" . $m['akun_foto_ktp'])) : 
+                                    $ext_ktp = strtolower(pathinfo($m['akun_foto_ktp'], PATHINFO_EXTENSION));
+                                ?>
+                                    <a href="../assets/upload_ktp/<?= htmlspecialchars($m['akun_foto_ktp']); ?>" target="_blank" class="btn btn-sm btn-outline-teal rounded-pill px-3 py-1">
+                                        <i class="fa-solid <?= ($ext_ktp === 'pdf') ? 'fa-file-pdf text-danger' : 'fa-id-card text-teal'; ?> me-1"></i> Buka KTP
+                                    </a>
+                                <?php else : ?>
+                                    <span class="badge bg-secondary-subtle text-secondary border">Belum Ada</span>
+                                <?php endif; ?>
+                            </div>
+                        </li>
+                    </ul>
+                </div>
+                <div class="modal-footer border-0 pt-0">
+                    <button type="button" class="btn btn-secondary rounded-pill px-4" data-bs-dismiss="modal">Tutup</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 4. MODAL TERIMA PENGAJUAN -->
+    <div class="modal fade" id="modalTerima<?= $m['id']; ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content rounded-4 border-0 shadow">
+                <div class="modal-header border-0 pb-0">
+                    <h5 class="modal-title fw-bold text-success"><i class="fa-solid fa-circle-check me-2"></i>Terima Pengajuan Sampel</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <form action="proses_update_pengajuan.php" method="POST">
+                    <div class="modal-body text-start">
+                        <input type="hidden" name="id_pengajuan" value="<?= $m['id']; ?>">
+                        <input type="hidden" name="status" value="Sampel Diterima">
+                        <p class="small text-secondary mb-3">
+                            Apakah Anda yakin sampel fisik dari <strong><?= htmlspecialchars($nama_pemohon_m); ?></strong> (<strong><?= $jumlah_s_m; ?> Sampel</strong>) sudah diterima dan siap diterbitkan Nomor LP?
+                        </p>
+                    </div>
+                    <div class="modal-footer border-0 pt-0">
+                        <button type="button" class="btn btn-light rounded-pill" data-bs-dismiss="modal">Batal</button>
+                        <button type="submit" class="btn btn-success rounded-pill px-4">Setujui & Terbitkan LP</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- 5. MODAL TOLAK PENGAJUAN -->
+    <div class="modal fade" id="modalTolak<?= $m['id']; ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content rounded-4 border-0 shadow">
+                <div class="modal-header border-0 pb-0">
+                    <h5 class="modal-title fw-bold text-danger"><i class="fa-solid fa-circle-xmark me-2"></i>Tolak Pengajuan Sampel</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <form action="proses_update_pengajuan.php" method="POST">
+                    <div class="modal-body text-start">
+                        <input type="hidden" name="id_pengajuan" value="<?= $m['id']; ?>">
+                        <input type="hidden" name="status" value="Pengajuan Ditolak">
+                        <div class="mb-3">
+                            <label class="form-label fw-semibold small">Alasan Penolakan</label>
+                            <textarea name="alasan_penolakan" class="form-control" rows="3" required></textarea>
+                        </div>
+                    </div>
+                    <div class="modal-footer border-0 pt-0">
+                        <button type="button" class="btn btn-light rounded-pill" data-bs-dismiss="modal">Batal</button>
+                        <button type="submit" class="btn btn-danger rounded-pill px-4">Tolak Pengajuan</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- 6. MODAL UPLOAD BILL BARU / BENDAHARA -->
+    <div class="modal fade" id="modalBillBaru<?= $m['id']; ?>" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content rounded-4 border-0 shadow">
+                <div class="modal-header border-0 pb-0">
+                    <h5 class="modal-title fw-bold text-dark"><i class="fa-solid fa-file-invoice me-2 text-teal"></i>Upload Dokumen Billing Bendahara</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <form action="verifikasi_pembayaran.php" method="POST" enctype="multipart/form-data">
+                    <div class="modal-body text-start">
+                        <input type="hidden" name="id_pengajuan" value="<?= $m['id']; ?>">
+                        <input type="hidden" name="aksi" value="upload_bill_baru">
+                        <label class="form-label small fw-semibold">Pilih Berkas PDF Billing dari Bendahara</label>
+                        <input type="file" name="file_bill_baru" class="form-control mb-1" accept="application/pdf" required>
+                        <small class="text-muted"><i class="fa-solid fa-info-circle me-1"></i>Hanya file bertipe PDF. Maksimal 5 MB.</small>
+                    </div>
+                    <div class="modal-footer border-0 pt-0">
+                        <button type="button" class="btn btn-light rounded-pill" data-bs-dismiss="modal">Batal</button>
+                        <button type="submit" class="btn btn-teal rounded-pill px-4 text-white" style="background:#0f766e;">Unggah Billing</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+<?php 
+    endforeach; 
+endif;
+?>
+
+<!-- MODAL POP-UP DAFTAR PENGADUAN & KONTRAK PELANGGAN -->
+<div class="modal fade" id="modalPopupKomplain" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+        <div class="modal-content rounded-4 border-0 shadow-lg">
+            <div class="modal-header bg-danger text-white border-0">
+                <h5 class="modal-title fw-bold">
+                    <i class="fa-solid fa-triangle-exclamation me-2"></i>Daftar Pengaduan & Kontrak Masuk
+                </h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body p-4 bg-light">
+                <div class="table-responsive bg-white rounded-3 p-2 shadow-sm">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="table-light">
+                            <tr class="text-center small text-secondary">
+                                <th>NO</th>
+                                <th>WAKTU</th>
+                                <th>PEMOHON</th>
+                                <th>NO. LP</th>
+                                <th>KELUHAN</th>
+                                <th>KONTRAK</th>
+                                <th>AKSI</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php 
+                            $q_popup_data = mysqli_query($conn, "SELECT pengaduan.*, pengajuan.no_lp, pelanggan.nama_lengkap, pelanggan.username 
+                                                                 FROM pengaduan 
+                                                                 JOIN pengajuan ON pengaduan.id_pengajuan = pengajuan.id 
+                                                                 JOIN pelanggan ON pengaduan.id_pelanggan = pelanggan.id 
+                                                                 WHERE pengaduan.status_baca != 'Selesai' OR pengaduan.status_baca IS NULL
+                                                                 ORDER BY pengaduan.id DESC");
+                            if ($q_popup_data && mysqli_num_rows($q_popup_data) > 0) {
+                                $no_pop = 1;
+                                while ($row_pop = mysqli_fetch_assoc($q_popup_data)) {
+                            ?>
+                            <tr>
+                                <td class="fw-bold text-center"><?= $no_pop++; ?></td>
+                                <td class="small text-center text-muted"><?= date('d M Y, H:i', strtotime($row_pop['tanggal_pengaduan'])); ?></td>
+                                <td>
+                                    <strong><?= htmlspecialchars($row_pop['nama_lengkap']); ?></strong><br>
+                                    <small class="text-muted">@<?= htmlspecialchars($row_pop['username']); ?></small>
+                                </td>
+                                <td class="text-center">
+                                    <span class="badge bg-secondary"><?= htmlspecialchars($row_pop['no_lp'] ?? '-'); ?></span>
+                                </td>
+                                <td style="max-width: 200px;">
+                                    <p class="mb-0 small text-dark"><?= nl2br(htmlspecialchars($row_pop['isi_keluhan'])); ?></p>
+                                </td>
+                                <td class="text-center">
+                                    <?php if (!empty($row_pop['file_pendukung'])) { ?>
+                                        <a href="../assets/upload_komplain/<?= $row_pop['file_pendukung']; ?>" target="_blank" class="btn btn-sm btn-outline-danger rounded-pill px-3 shadow-sm" style="font-size: 11px;">
+                                            <i class="fa-solid fa-file-pdf me-1"></i> Kontrak
+                                        </a>
+                                    <?php } else { ?>
+                                        <span class="badge bg-light text-muted">Tidak ada</span>
+                                    <?php } ?>
+                                </td>
+                                <td class="text-center">
+                                    <a href="proses_baca_pengaduan.php?id=<?= $row_pop['id']; ?>" class="btn btn-sm btn-success rounded-pill px-3 shadow-sm" style="font-size: 11px;" title="Tandai Selesai">
+                                        <i class="fa-solid fa-check me-1"></i> Selesai
+                                    </a>
+                                </td>
+                            </tr>
+                            <?php 
+                                }
+                            } else {
+                            ?>
+                            <tr>
+                                <td colspan="7" class="text-center py-4 text-muted">Belum ada pengaduan baru yang masuk.</td>
+                            </tr>
+                            <?php } ?>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer border-0">
+                <button type="button" class="btn btn-secondary rounded-pill px-4" data-bs-dismiss="modal">Tutup</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- MODAL GANTI FOTO PROFIL ADMIN -->
+<div class="modal fade" id="modalGantiFotoAdmin" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content rounded-4 border-0 shadow">
+            <div class="modal-header border-0 pb-0">
+                <h5 class="modal-title fw-bold text-dark"><i class="fa-solid fa-camera me-2 text-teal"></i>Ganti Foto Profil Admin</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            
+            <form action="ganti_profile_admin.php" method="POST" enctype="multipart/form-data">
+                <input type="file" id="inputFotoAdmin" name="foto_admin" accept="image/*" class="d-none" onchange="previewImageAdmin(event)" required>
+
+                <div class="modal-body text-center py-4">
+                    <div class="profile-avatar-wrapper mb-2" onclick="document.getElementById('inputFotoAdmin').click();">
+                        <?php if (!empty($foto_admin) && file_exists("../assets/upload/" . $foto_admin)) : ?>
+                            <img id="avatarPreviewAdmin" src="../assets/upload/<?= $foto_admin; ?>" alt="Foto Profil Admin" class="profile-avatar-img shadow-sm">
+                        <?php else : ?>
+                            <img id="avatarPreviewAdmin" src="https://ui-avatars.com/api/?name=<?= urlencode($nama_admin_tampil); ?>&background=0f766e&color=ffffff&bold=true" alt="Foto Profil Admin" class="profile-avatar-img shadow-sm">
+                        <?php endif; ?>
+
+                        <div class="camera-badge">
+                            <i class="fa-solid fa-camera"></i>
+                        </div>
+                    </div>
+                    <p class="text-muted small mt-2 mb-0">Klik foto untuk mengganti</p>
+                </div>
+
+                <div class="modal-footer border-0 pt-0 justify-content-center pb-4">
+                    <button type="button" class="btn btn-light rounded-pill px-4" data-bs-dismiss="modal">Batal</button>
+                    <button type="submit" class="btn text-white rounded-pill px-4" style="background:#0f766e;">Simpan Foto</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+/* =========================================================
+   TOGGLE DESKRIPSI PANJANG DI KOLOM JENIS CONTOH
+========================================================= */
+function toggleDesc(id, btn) {
+    const el = document.getElementById('descText' + id);
+    if (!el) return;
+    const expanded = el.classList.toggle('desc-expanded');
+    btn.textContent = expanded ? 'Sembunyikan' : 'Lihat selengkapnya';
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+    document.querySelectorAll('.desc-clamp').forEach(function (el) {
+        const toggleBtn = el.parentElement.querySelector('.desc-toggle');
+        if (!toggleBtn) return;
+        // Sembunyikan tombol jika teks memang tidak terpotong (pendek)
+        if (el.scrollHeight <= el.clientHeight + 1) {
+            toggleBtn.style.display = 'none';
+        }
+    });
+});
+
+function previewImageAdmin(event) {
+    const reader = new FileReader();
+    reader.onload = function(){
+        const output = document.getElementById('avatarPreviewAdmin');
+        output.src = reader.result;
+    };
+    if (event.target.files[0]) {
+        reader.readAsDataURL(event.target.files[0]);
+    }
+}
+
+/* =========================================================
+   DOWNLOAD PDF DOKUMEN TENDER KONTRAK (F 7.1) - SISI ADMIN
+========================================================= */
+function downloadKontrakAdmin(id, namaPemohon) {
+    const element = document.getElementById('kontrakAdminDoc' + id);
+
+    if (!element) {
+        alert('Dokumen kontrak tidak ditemukan.');
+        return;
+    }
+
+    const btn = document.querySelector(
+        '#modalKontrak' + id + ' .modal-footer button.btn-danger'
+    );
+    const originalText = btn ? btn.innerHTML : '';
+
+    if (btn) {
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin me-1"></i> Sedang Membuat PDF...';
+        btn.disabled = true;
+    }
+
+    const original = {
+        width: element.style.width,
+        maxWidth: element.style.maxWidth,
+        margin: element.style.margin,
+        padding: element.style.padding,
+        boxSizing: element.style.boxSizing,
+        minHeight: element.style.minHeight,
+        height: element.style.height
+    };
+
+    // Buat ukuran capture mengikuti kertas F 7.1, tetapi seluruh isi
+    // akan diperkecil secara proporsional agar MUAT 1 HALAMAN A4.
+    element.style.width = '210mm';
+    element.style.maxWidth = '210mm';
+    element.style.margin = '0';
+    element.style.padding = '0 10mm 10mm';
+    element.style.boxSizing = 'border-box';
+    element.style.minHeight = '0';
+    element.style.height = 'auto';
+
+    const signature = element.querySelector('.f71-applicant-sign img');
+
+    const waitForImage = signature && !signature.complete
+        ? new Promise(resolve => {
+            signature.onload = resolve;
+            signature.onerror = resolve;
+        })
+        : Promise.resolve();
+
+    waitForImage.then(function () {
+        setTimeout(function () {
+
+            html2canvas(element, {
+                scale: 3,
+                useCORS: true,
+                allowTaint: false,
+                logging: false,
+                backgroundColor: '#ffffff',
+                imageTimeout: 0,
+                width: element.scrollWidth,
+                height: element.scrollHeight,
+                windowWidth: element.scrollWidth,
+                windowHeight: element.scrollHeight,
+                scrollX: 0,
+                scrollY: 0
+            }).then(function (canvas) {
+
+                // Kembalikan tampilan modal seperti semula.
+                element.style.width = original.width;
+                element.style.maxWidth = original.maxWidth;
+                element.style.margin = original.margin;
+                element.style.padding = original.padding;
+                element.style.boxSizing = original.boxSizing;
+                element.style.minHeight = original.minHeight;
+                element.style.height = original.height;
+
+                const { jsPDF } = window.jspdf;
+
+                const pdf = new jsPDF({
+                    orientation: 'portrait',
+                    unit: 'mm',
+                    format: 'a4',
+                    compress: true
+                });
+
+                const pageWidth = 210;
+                const pageHeight = 297;
+                const margin = 7;
+
+                const maxWidth = pageWidth - (margin * 2);
+                const maxHeight = pageHeight - (margin * 2);
+
+                // Skala berdasarkan DIMENSI TERBESAR agar seluruh dokumen,
+                // termasuk TTD paling bawah, masuk ke satu halaman.
+                const scaleX = maxWidth / canvas.width;
+                const scaleY = maxHeight / canvas.height;
+                const fitScale = Math.min(scaleX, scaleY);
+
+                const imgWidth = canvas.width * fitScale;
+                const imgHeight = canvas.height * fitScale;
+
+                // Center secara horizontal dan vertikal.
+                const posX = (pageWidth - imgWidth) / 2;
+                const posY = (pageHeight - imgHeight) / 2;
+
+                const imgData = canvas.toDataURL('image/jpeg', 0.95);
+
+                pdf.addImage(
+                    imgData,
+                    'JPEG',
+                    posX,
+                    posY,
+                    imgWidth,
+                    imgHeight,
+                    undefined,
+                    'FAST'
+                );
+
+                // SELALU 1 HALAMAN.
+                pdf.save(
+                    'TenderKontrak_F71_' + namaPemohon + '.pdf'
+                );
+
+                if (btn) {
+                    btn.innerHTML = originalText;
+                    btn.disabled = false;
+                }
+
+            }).catch(function (err) {
+
+                element.style.width = original.width;
+                element.style.maxWidth = original.maxWidth;
+                element.style.margin = original.margin;
+                element.style.padding = original.padding;
+                element.style.boxSizing = original.boxSizing;
+                element.style.minHeight = original.minHeight;
+                element.style.height = original.height;
+
+                console.error(err);
+                alert('Terjadi kesalahan saat membuat PDF dokumen kontrak.');
+
+                if (btn) {
+                    btn.innerHTML = originalText;
+                    btn.disabled = false;
+                }
+            });
+
+        }, 300);
+    });
+}
+</script>
+
+</body>
+</html>
